@@ -93,6 +93,44 @@ Branch: `rebuild/upstream-v2.1`. Deploy target: `/Applications/nve.app` (via
     `window.title` is set. Keep `window.titleVisibility = .hidden` reasserted inside
     `applyDocumentMetadata`, not just once at window creation.
 
+12. **SwiftUI `ScrollView` inside `NSHostingView` can anchor content at the vertical centre, not
+    the top.** With `safeAreaRegions = []` on the host, a plain ScrollView whose content is taller
+    than the viewport sometimes drew the first child *above* y=0 and let the tab strip clip it. The
+    fix in `ContentView+StartupOverlay.swift` is a `GeometryReader` with
+    `frame(width:height:)` on the ScrollView AND `frame(minHeight: proxy.size.height,
+    alignment: .top)` on the inner stack — top-anchored whether content fits or scrolls. **Lesson:
+    don't trust `maxHeight: .infinity` alone inside a non-standard host; give the ScrollView an
+    explicit geometry.**
+
+13. **`pageZoom` is the clean zoom knob for a markdown WKWebView.** View-level `magnification`
+    (via `allowsMagnification`) gives a smooth pinch but blurry text; CSS `document.body.style.zoom`
+    needs script injection. `WKWebView.pageZoom` is sharp, applies everywhere, and is one property
+    to persist. Fork subclasses WKWebView as `NVEMarkdownPreviewZoomWebView` and overrides
+    `scrollWheel` (Cm d-modifier → delta) and `magnify` (multiplicative) — both route through a
+    single `onZoomChange(CGFloat)` callback so the toolbar, pinch and Cmd+scroll drive the same
+    state. See `MarkdownPreviewWebView.swift`.
+
+## Upstream merges
+
+- **2026-11-29 → `v2.2.7`** (merge base `017990e2`, 506 commits, 11 tags).
+  Four conflicts resolved, all in files the fork shell edits:
+  - `App/MacDocumentWindowTabs.swift` — kept fork's `forkInAppTabsEnabled` guard **and** upstream
+    v2.2.7's `!isTerminating` + `entries.values.contains { window === parent }` check
+    (upstream PR #1085, "restored tabs no longer regroup into a closed parent").
+  - `UI/MacDocumentContentController.swift` — kept **both** `bottomContent` (fork, preview
+    placement) and `console` (upstream, MeierScript run console). Column order is
+    `[header, content, bottom, console, status, find]`.
+  - `UI/VirtualEditorView+macOS.swift` — fork's tree-sitter viewport seam stays at the top of the
+    highlight pass; upstream's `literalState = startingLiteralState` initializer (v2.2.2 literal
+    scanner upgrade) sits on the fall-through so block comments / raw strings still track across
+    lines when tree-sitter is off.
+  - `UI/ContentView.swift` (`macOSTOCSplitLayout`) — merged fork's project-navigator
+    leading/trailing with upstream v2.2.7's TOC leading/trailing (`tocSidebarIsTrailing`,
+    `tocSidebarColumn`). Both sidebars are now placeable independently on either edge.
+- **Notable upstream features now present**: MeierScript language + run console (v2.2.2–3), offline
+  KaTeX math preview (v2.1.7), JSON/XML folding Mac + iOS (v2.2.4–5), "Ignore Whitespace" in Git
+  diffs (v2.2.5), project-sidebar expanded-folder preservation and TOC placement settings (v2.2.7).
+
 ## Known limitations / next candidates
 
 - **Code folding (true in-editor)** — the model is built; hiding lines + gutter chevrons needs a
