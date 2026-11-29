@@ -4,7 +4,7 @@ import Foundation
 // MARK: - Sidebar Table of Contents
 
 struct SidebarView: View {
-    private enum TOCItemKind: String, Hashable {
+    nonisolated private enum TOCItemKind: String, Hashable, Sendable {
         case heading
         case type
         case function
@@ -14,7 +14,7 @@ struct SidebarView: View {
         case placeholder
     }
 
-    private struct TOCItem: Identifiable, Hashable {
+    nonisolated private struct TOCItem: Identifiable, Hashable, Sendable {
         let id: String
         let title: String
         let line: Int?
@@ -37,6 +37,22 @@ struct SidebarView: View {
     ]
     @State private var tocRefreshTask: Task<Void, Never>?
     @State private var selectedTOCItemID: String?
+    /// Base text size of table of contents entries; 13 keeps the original sizes (#1086).
+    @AppStorage(SidebarView.fontSizePreferenceKey) private var tocFontSize: Double = SidebarView.defaultFontSize
+
+    static let fontSizePreferenceKey = "SettingsTOCSidebarFontSize"
+    static let defaultFontSize: Double = 13
+    static let fontSizeRange: ClosedRange<Double> = 9...18
+
+    /// Scales a design size so entries keep their relative hierarchy at any base size.
+    static func scaledFontSize(_ designSize: CGFloat, baseSize: Double) -> CGFloat {
+        let base = min(max(baseSize, fontSizeRange.lowerBound), fontSizeRange.upperBound)
+        return (designSize * CGFloat(base / defaultFontSize) * 2).rounded() / 2
+    }
+
+    private func scaled(_ designSize: CGFloat) -> CGFloat {
+        Self.scaledFontSize(designSize, baseSize: tocFontSize)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -169,7 +185,7 @@ struct SidebarView: View {
 
             if let line = item.line {
                 Text("L\(line)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: scaled(10), weight: .medium, design: .monospaced))
                     .foregroundStyle(isSelected ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.78))
             }
         }
@@ -210,12 +226,12 @@ struct SidebarView: View {
             EmptyView()
         } else if item.kind == .heading {
             Text(String(repeating: "#", count: max(1, min(item.level, 3))))
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .font(.system(size: scaled(10), weight: .bold, design: .monospaced))
                 .foregroundStyle(color)
                 .frame(width: 24, alignment: .leading)
         } else {
             Image(systemName: tocIconName(for: item.kind))
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: scaled(11), weight: .semibold))
                 .foregroundStyle(color)
                 .frame(width: 18)
         }
@@ -225,23 +241,23 @@ struct SidebarView: View {
         if language == "markdown", item.kind == .heading {
             switch item.level {
             case 1:
-                return .system(size: 13, weight: .bold)
+                return .system(size: scaled(13), weight: .bold)
             case 2:
-                return .system(size: 12.5, weight: .semibold)
+                return .system(size: scaled(12.5), weight: .semibold)
             case 3:
-                return .system(size: 12, weight: .medium)
+                return .system(size: scaled(12), weight: .medium)
             default:
-                return .system(size: 12, weight: .regular)
+                return .system(size: scaled(12), weight: .regular)
             }
         }
 
         switch item.level {
         case 1:
-            return .system(size: 13, weight: .semibold)
+            return .system(size: scaled(13), weight: .semibold)
         case 2:
-            return .system(size: 12.5, weight: .medium)
+            return .system(size: scaled(12.5), weight: .medium)
         default:
-            return .system(size: 12, weight: .regular)
+            return .system(size: scaled(12), weight: .regular)
         }
     }
 
@@ -411,7 +427,11 @@ struct SidebarView: View {
         tocRefreshTask = Task(priority: .utility) {
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { return }
-            let generated = SidebarView.generateTableOfContents(content: snapshotContent, language: snapshotLanguage)
+            // This Task inherits the main actor; scan the document on a background thread.
+            let generated = await Task.detached(priority: .utility) {
+                SidebarView.generateTableOfContents(content: snapshotContent, language: snapshotLanguage)
+            }.value
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 tocItems = generated
             }
@@ -419,7 +439,7 @@ struct SidebarView: View {
     }
 
     // Naive line-scanning TOC: looks for language-specific declarations or headers.
-    private static func generateTableOfContents(content: String, language: String) -> [TOCItem] {
+    nonisolated private static func generateTableOfContents(content: String, language: String) -> [TOCItem] {
         guard !content.isEmpty else {
             return [placeholderTOCItem(id: "empty", title: "No content available")]
         }
@@ -524,7 +544,7 @@ struct SidebarView: View {
             : toc
     }
 
-    private static func swiftTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func swiftTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let leadingSpaces = line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { total, character in
             total + (character == "\t" ? 4 : 1)
         }
@@ -579,7 +599,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func pythonTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func pythonTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("# MARK:") || trimmed.hasPrefix("# region") {
@@ -592,7 +612,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func scriptTOCItem(for line: String, index: Int, language: String, idPrefix: String) -> TOCItem? {
+    nonisolated private static func scriptTOCItem(for line: String, index: Int, language: String, idPrefix: String) -> TOCItem? {
         let leadingSpaces = leadingIndentSpaces(in: line)
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
@@ -613,7 +633,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func jvmTOCItem(for line: String, index: Int, language: String, idPrefix: String) -> TOCItem? {
+    nonisolated private static func jvmTOCItem(for line: String, index: Int, language: String, idPrefix: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("// MARK:") || trimmed.hasPrefix("// region") {
@@ -629,7 +649,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func kotlinTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func kotlinTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("// MARK:") || trimmed.hasPrefix("// region") {
@@ -646,7 +666,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func goTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func goTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("// MARK:") || trimmed.hasPrefix("// region") {
@@ -660,7 +680,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func rubyTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func rubyTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("# MARK:") || trimmed.hasPrefix("# region") {
@@ -672,7 +692,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func rustTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func rustTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("// MARK:") || trimmed.hasPrefix("// region") {
@@ -688,7 +708,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func phpTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func phpTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("// MARK:") || trimmed.hasPrefix("// region") {
@@ -704,7 +724,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func objectiveCTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func objectiveCTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("#pragma mark") || trimmed.hasPrefix("// MARK:") {
@@ -717,7 +737,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func cFamilyTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func cFamilyTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("#pragma mark") || trimmed.hasPrefix("// MARK:") || trimmed.hasPrefix("// region") {
@@ -733,7 +753,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func csharpTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func csharpTOCItem(for line: String, index: Int, language: String) -> TOCItem? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("// MARK:") || trimmed.hasPrefix("#region") {
@@ -750,7 +770,7 @@ struct SidebarView: View {
         return nil
     }
 
-    private static func markupTOCItem(for line: String, previousLine: String?, index: Int, language: String) -> TOCItem? {
+    nonisolated private static func markupTOCItem(for line: String, previousLine: String?, index: Int, language: String) -> TOCItem? {
         let trimmed = line
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}"))
@@ -792,28 +812,28 @@ struct SidebarView: View {
         return nil
     }
 
-    static func tocItemsForTesting(content: String, language: String) -> [(line: Int?, title: String)] {
+    nonisolated static func tocItemsForTesting(content: String, language: String) -> [(line: Int?, title: String)] {
         generateTableOfContents(content: content, language: language).map { ($0.line, $0.title) }
     }
 
-    private static func leadingIndentSpaces(in line: String) -> Int {
+    nonisolated private static func leadingIndentSpaces(in line: String) -> Int {
         line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { total, character in
             total + (character == "\t" ? 4 : 1)
         }
     }
 
-    private static func swiftLineLooksLikeProperty(_ trimmed: String) -> Bool {
+    nonisolated private static func swiftLineLooksLikeProperty(_ trimmed: String) -> Bool {
         trimmed.hasPrefix("var ") || trimmed.hasPrefix("let ")
     }
 
-    private static func placeholderTOCItem(id: String, title: String) -> TOCItem {
+    nonisolated private static func placeholderTOCItem(id: String, title: String) -> TOCItem {
         TOCItem(id: id, title: title, line: nil, level: 1, kind: .placeholder)
     }
 
-    private static let tocLargeContentUTF16Threshold = 400_000
-    private static let tocLargeLineCountThreshold = 10_000
+    nonisolated private static let tocLargeContentUTF16Threshold = 400_000
+    nonisolated private static let tocLargeLineCountThreshold = 10_000
 
-    private static func makeTOCItem(id: String, title: String, line: Int, language: String) -> TOCItem {
+    nonisolated private static func makeTOCItem(id: String, title: String, line: Int, language: String) -> TOCItem {
         let metadata = tocMetadata(for: title, language: language)
         return TOCItem(
             id: id,
@@ -824,7 +844,7 @@ struct SidebarView: View {
         )
     }
 
-    private static func tocMetadata(for rawTitle: String, language: String) -> (title: String, level: Int, kind: TOCItemKind) {
+    nonisolated private static func tocMetadata(for rawTitle: String, language: String) -> (title: String, level: Int, kind: TOCItemKind) {
         let title = rawTitle.trimmingCharacters(in: .whitespaces)
         if language == "markdown", title.hasPrefix("#") {
             let level = min(max(title.prefix { $0 == "#" }.count, 1), 6)
@@ -1014,7 +1034,15 @@ struct ProjectStructureSidebarView: View {
     /// containing folder as the project root and reveals the file.
     var onSyncToCurrentFile: (() -> Void)? = nil
     @State private var expandedDirectories: Set<String> = []
+#if os(macOS)
+    /// Each native Mac tab is its own window with its own sidebar. Opening a
+    /// file from the sidebar creates a new tab, so folder expansion is shared
+    /// app state, like the sidebar's width and mode; per-window storage made
+    /// the new tab's sidebar start collapsed.
+    @AppStorage(ProjectSidebarExpansionStore.sharedStorageKey) private var persistedExpansionState: String = ""
+#else
     @EditorWindowStorage("ProjectSidebarExpandedDirectories.v1") private var persistedExpansionState: String = ""
+#endif
     @State private var persistedExpansionByRoot: [String: [String]] = [:]
     @State private var expansionPersistenceTask: Task<Void, Never>?
     @State private var loadingDirectoryIDs: Set<String> = []
@@ -1095,6 +1123,19 @@ struct ProjectStructureSidebarView: View {
             restorePersistedExpansionState()
             loadExpandedUnloadedDirectories()
         }
+#if os(macOS)
+        .onChange(of: persistedExpansionState) { _, newValue in
+            // Another tab's sidebar expanded or collapsed folders of this project.
+            guard expansionPersistenceTask == nil,
+                  let rootPath = rootFolderURL?.standardizedFileURL.path else { return }
+            let stored = ProjectSidebarExpansionStore.decode(newValue)
+            persistedExpansionByRoot = stored
+            let shared = Set(stored[rootPath] ?? [])
+            guard shared != expandedDirectories else { return }
+            expandedDirectories = shared
+            loadExpandedUnloadedDirectories()
+        }
+#endif
         .onChange(of: nodes.count) { _, _ in
             refreshFileIconStyleCache()
             revealTargetIfNeeded()
@@ -1918,19 +1959,16 @@ struct ProjectStructureSidebarView: View {
             expandedDirectories.removeAll()
             return
         }
-        guard let data = persistedExpansionState.data(using: .utf8),
-              let stored = try? JSONDecoder().decode([String: [String]].self, from: data) else {
-            persistedExpansionByRoot = [:]
-            expandedDirectories.removeAll()
-            return
-        }
+        let stored = ProjectSidebarExpansionStore.decode(persistedExpansionState)
         persistedExpansionByRoot = stored
         expandedDirectories = Set(stored[rootPath] ?? [])
     }
 
     private func persistExpansionState() {
         guard let rootPath = rootFolderURL?.standardizedFileURL.path else { return }
-        var stored = persistedExpansionByRoot
+        // Start from the stored value, which other tabs may have changed for
+        // other projects since this sidebar read it.
+        var stored = ProjectSidebarExpansionStore.decode(persistedExpansionState)
         stored[rootPath] = expandedDirectories.sorted()
         persistedExpansionByRoot = stored
         expansionPersistenceTask?.cancel()
@@ -1942,11 +1980,11 @@ struct ProjectStructureSidebarView: View {
     }
 
     private func persistExpansionStateNow() {
+        expansionPersistenceTask = nil
         guard !persistedExpansionByRoot.isEmpty,
               let data = try? JSONEncoder().encode(persistedExpansionByRoot),
               let value = String(data: data, encoding: .utf8) else { return }
         persistedExpansionState = value
-        expansionPersistenceTask = nil
     }
 
     private var filteredNodes: [ProjectTreeNode] {
@@ -2176,6 +2214,12 @@ struct ProjectStructureSidebarView: View {
             let gitStatus = gitFileStatusMap[gitRelPath]
             return AnyView(
                 Button {
+                    // The file may open in a new tab whose sidebar reads the
+                    // stored expansion, so store a pending change first.
+                    if expansionPersistenceTask != nil {
+                        expansionPersistenceTask?.cancel()
+                        persistExpansionStateNow()
+                    }
                     onOpenProjectFile(node.url)
                 } label: {
                     HStack(spacing: 6) {
@@ -2868,4 +2912,15 @@ struct ProjectTreeNode: Identifiable {
     /// This distinguishes it from an expanded directory that was read and is empty.
     var childrenLoaded: Bool = false
     var id: String { url.path }
+}
+
+/// Folder expansion of the project sidebar, stored as JSON keyed by project root path.
+enum ProjectSidebarExpansionStore {
+    static let sharedStorageKey = "ProjectSidebarExpandedDirectories.shared.v1"
+
+    static func decode(_ value: String) -> [String: [String]] {
+        guard let data = value.data(using: .utf8),
+              let stored = try? JSONDecoder().decode([String: [String]].self, from: data) else { return [:] }
+        return stored
+    }
 }

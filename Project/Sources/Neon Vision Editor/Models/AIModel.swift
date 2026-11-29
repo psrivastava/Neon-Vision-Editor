@@ -16,6 +16,8 @@ public enum AIModel: String, CaseIterable, Identifiable {
     case gemini
     case anthropic
     case openCodeGo
+    case cheaperInference
+    case apiRoute
     case customProvider
 
     public var id: String { rawValue }
@@ -28,6 +30,8 @@ public enum AIModel: String, CaseIterable, Identifiable {
         case .gemini: return "Gemini"
         case .anthropic: return "Anthropic"
         case .openCodeGo: return "OpenCode Go"
+        case .cheaperInference: return "Cheaper Inference"
+        case .apiRoute: return "API Route"
         case .customProvider: return "Custom (OpenAI-compatible)"
         }
     }

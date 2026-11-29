@@ -118,7 +118,150 @@
     <section class="timeline" aria-label="Neon Vision Editor changelog">
     <!-- CHANGELOG_ENTRIES:START -->
       <article class="release current">
-        <div class="release-header"><h2>v2.1.3</h2><span class="date">25 October 2026</span><span class="latest">Latest</span></div>
+        <div class="release-header"><h2>v2.2.7</h2><span class="date">24 November 2026</span><span class="latest">Latest</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>Toggle Comment (⌘/), Duplicate Line (⌥⇧⌘↓) and Delete Line (⇧⌘K) in the Mac Editor menu and on the iPad keyboard.</p></div>
+          <div class="item"><span class="badge new">New</span><p>The table of contents sidebar can sit on the right of the editor on the Mac, and its text size can be changed.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The Copy button on a code block in the Markdown preview copies the code to the clipboard. Before, it did nothing (<a href="https://github.com/h3pdesign/Neon-Vision-Editor/issues/1081">#1081</a>).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>A single quote in a Markdown preview code block shows as `&#x27;`, not `&amp;#39;` (<a href="https://github.com/h3pdesign/Neon-Vision-Editor/issues/1082">#1082</a>).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, closing restored tabs one after another no longer quits the app, and closing the last window keeps its documents from reopening at the next launch (<a href="https://github.com/h3pdesign/Neon-Vision-Editor/issues/1085">#1085</a>).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, folders you expanded in the project sidebar stay expanded when you open a file from it. Before, the file opened in a new tab whose sidebar showed every folder collapsed except the one holding the file.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Join Lines joins the selected lines, or the current line with the next one. Before, it joined the whole document into one line and dropped blank lines.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Duplicate Line, Delete Line, Toggle Comment, Convert to Uppercase or Lowercase and Sort Lines in the command palette change only the selected lines or the current line. Before, they changed the whole document.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Trim Trailing Whitespace keeps indentation and Windows line endings. Before, it also removed spaces at the start of each line.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The minimap marks only comments as section markers. Before, code lines such as `let sectionCount = 3` or a string containing a marker word such as FIXME showed up as section markers. Trailing comments such as `value = 1 // FIXME: check` still count.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The minimap ignores comment markers inside strings, so a URL such as `&quot;https://example.com/FIXME:&quot;` or a Python string `&#x27;# FIXME:&#x27;` no longer shows up as a section marker.</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.2.6</h2><span class="date">19 November 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>On iPhone and iPad, the system font picker opens on the editor font you use now.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, the app no longer quits when you make a window narrow enough that toolbar buttons move into the overflow menu. This happened on macOS 26 when resizing a window (<a href="https://github.com/h3pdesign/Neon-Vision-Editor/issues/1055">#1055</a>).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, MeierScript completion offers your own functions and their parameters, even when declared far above the caret. Before, only functions within about 1,200 characters above the caret were found.</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.2.5</h2><span class="date">18 November 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>On iPhone and iPad, placing the cursor no longer scrolls the text under your finger.</p></div>
+          <div class="item"><span class="badge new">New</span><p>With VoiceOver on iPhone and iPad, Fold, Unfold, Fold All and Unfold All are in the Actions rotor.</p></div>
+          <div class="item"><span class="badge new">New</span><p>On an iPad keyboard, Fold All (⌥⇧⌘←) and Unfold All (⌥⇧⌘→) work as on the Mac.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, the integrated terminal starts without a stray `%` line and without a wrapped banner: zsh now gets the panel&#x27;s real width, and the banner is a short &quot;zsh in &lt;folder&gt;&quot; line with the home folder shown as `~`. iCloud Drive folders show by name instead of their Mobile Documents path.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On iPhone and iPad, tapping or dragging to place the cursor no longer scrolls the text under your finger, so a second tap on the same line lands where you aim instead of jumping elsewhere (<a href="https://github.com/h3pdesign/Neon-Vision-Editor/issues/1036">#1036</a>, <a href="https://github.com/h3pdesign/Neon-Vision-Editor/issues/770">#770</a>).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On macOS 14 Sonoma, the app no longer crashes as soon as it opens (<a href="https://github.com/h3pdesign/Neon-Vision-Editor/issues/1042">#1042</a>).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>MeierScript completion finds functions declared after a comment in a file with CR-only (classic Mac) line breaks, after a string line ending in a backslash, and after an escaped quote inside a `&quot;&quot;&quot;` string, so their calls complete with the right parameters.</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.2.4</h2><span class="date">14 November 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>In the Mac version from GitHub, the run console shows the folder a script starts in.</p></div>
+          <div class="item"><span class="badge new">New</span><p>On the Mac, Fold All and Unfold All work from the Editor menu, and a folded block opens with a click on its ⋯ marker.</p></div>
+          <div class="item"><span class="badge new">New</span><p>On the Mac, JSON5 files with single-quoted strings and XML tags that span several lines fold correctly.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Editing a large file no longer makes later scrolling, clicking and typing slower: after the first edit, the editor found positions in the file by reading it from the start each time, and now starts from the nearest of evenly spaced markers instead.</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.2.3</h2><span class="date">13 November 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>In the Mac version from GitHub, the run console&#x27;s Output and Errors panes can be resized by dragging the divider between them.</p></div>
+          <div class="item"><span class="badge new">New</span><p>Console output stays scrolled to the start of its lines after each run instead of jumping to the middle.</p></div>
+          <div class="item"><span class="badge new">New</span><p>On the Mac, Text Replacements with punctuation shortcuts or several lines now appear in the word list.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>In the Mac version from GitHub, the run console&#x27;s Output and Errors panes stay scrolled to the start of their lines after each run instead of jumping to the middle of long lines.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, pasting or dropping text longer than the window now shows the pasted lines at the caret right away instead of an empty editor until you scroll.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, Text Replacement shortcuts that contain punctuation, such as “:beta:” or “=&gt;”, now list their phrase like other shortcuts do (#994).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, Text Replacements whose phrase spans several lines now appear in the completion list with a one-line preview, and accepting one inserts every line (#994).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>A function signature inside a MeierScript comment no longer changes the parameters that completion inserts for that function.</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.2.2</h2><span class="date">13 November 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>On iPhone and iPad, tapping a table of contents entry jumps to that heading, even far down a long document.</p></div>
+          <div class="item"><span class="badge new">New</span><p>Code completion stays quiet inside comments in more languages and keeps suggestions such as #include or $variable.</p></div>
+          <div class="item"><span class="badge new">New</span><p>On the Mac, text inside multi-line strings and MeierScript comments keeps its string or comment color.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, text inside multi-line `&quot;&quot;&quot;` strings in MeierScript, Swift, Kotlin, Python and TOML (and `&#x27;&#x27;&#x27;` strings in Python and TOML) is colored as a string on every line, instead of picking up keyword and type colors from the second line on.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>In MeierScript, keywords, numbers, `nil`, `true` and `false` inside comments and strings keep the comment or string color, and `/* … */` comments that span lines are colored on every line.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On iPhone, including iPhone Duo, a Hide Keyboard button sits above the keyboard, so you can close the keyboard and get back to the toolbar without scrolling the document. With the Keyboard Snippet Bar turned off, the button still appears on its own.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On iPhone and iPad, tapping a table of contents entry scrolls the editor to that heading, even far down a long document, and marks its line.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, AI code completion no longer stops after a URL in JSON, CSS, INI, .env, Dockerfile, nginx, CSV and log files, after `${#name}` in shell scripts, or after an apostrophe or Rust lifetime in TeX, Typst and Rust code.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Code completion recognizes the comment syntax of SQL, Lua, Ada, Perl, R, Makefile, Dockerfile, INI, COBOL, GraphQL, XML and ExpressionEngine, so it stays quiet inside comments.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Code suggestions that use `#`, `$`, `@`, `\`, `^` or `~`, such as `#include`, `$variable`, `@Override` or `\section`, are no longer discarded.</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.2.0</h2><span class="date">9 November 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>On the Mac, a Text Replacement shortcut such as “omw” lists its phrase first, and Tab or Return replaces it.</p></div>
+          <div class="item"><span class="badge new">New</span><p>With Reopen Last Session, Mac tabs come back in the order you left them.</p></div>
+          <div class="item"><span class="badge new">New</span><p>The Neon Pulse inbox complication on Apple Watch updates as soon as you capture a note.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On iPhone Duo, a Markdown, JSON, YAML, web, image or PDF preview next to the editor starts at the fold. Without a reported fold, the split stays as before.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>API Route uses claude-haiku-4-5 by default, keeps its API key in the Keychain, and lets you set your own model id (#957).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On the Mac, typing a Text Replacement shortcut such as &quot;omw&quot; lists its phrase first in the word list. Tab, Right Arrow or Return replaces the shortcut with the phrase (#959).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>With &quot;Reopen Last Session&quot;, Mac tabs reopen in the order you left them instead of reversed (#940).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The Neon Pulse inbox complication on Apple Watch updates as soon as you capture a note, instead of up to 30 minutes later.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The iPhone app sends status to Apple Watch only when the document, unsaved changes, conflicts or last save change, not after every pause in typing, and Neon Pulse complications refresh only when their data changes.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Documents on network and SMB volumes are no longer checked every 3 seconds while the app is in the background. They are checked as soon as you return, and every 10 seconds in Low Power Mode.</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.1.7</h2><span class="date">7 November 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>In the word list, Up and Down Arrow pick a word, Tab or Right Arrow accepts it, and Escape closes the list.</p></div>
+          <div class="item"><span class="badge new">New</span><p>Clicking a word in the list inserts it, and Return accepts a word you picked with the arrow keys.</p></div>
+          <div class="item"><span class="badge new">New</span><p>Cheaper Inference uses gpt-5.4-mini by default, keeps its API token in the Keychain, and lets you set your own model id.</p></div>
+          <div class="item"><span class="badge new">New</span><p>Markdown previews and PDF exports render inline and display TeX formulas offline with bundled KaTeX. Formula underscores are preserved, and document JavaScript remains disabled (#942).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Typing in large documents on iPhone and iPad is faster, with far less delay per keystroke in files over 1 MB.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>&quot;Suggest Words from System Dictionary&quot; on the Mac shows a list of matching words below the caret while you type. Up and Down Arrow pick a word, and Tab or Right Arrow accepts it. Return accepts it once you have picked a word with the arrow keys. Clicking a word inserts it, and Escape closes the list. Right Arrow now accepts inline suggestions as the setting describes, and Tab also works with Caps Lock on (#926).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Quitting with several tabs open on the Mac no longer crashes when a tab&#x27;s editor finishes opening while its window is closing (#875).</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.1.6</h2><span class="date">1 November 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>Completion options have their own section in Mac Settings under Editor.</p></div>
+          <div class="item"><span class="badge new">New</span><p>Notes in Mac Settings wrap onto more lines instead of being cut off.</p></div>
+          <div class="item"><span class="badge new">New</span><p>Where iPhone Duo doesn&#x27;t report the status bar&#x27;s position, the editor toolbar moves to the bottom of the screen.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On iPhone Duo&#x27;s unfolded display, the editor toolbar no longer covers the vertical status bar. Where the system doesn&#x27;t report the status bar&#x27;s position on that edge, the toolbar returns to the bottom of the screen (#891).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Typing and moving the caret on iPhone and iPad copies the document once per change instead of up to four times, which keeps large files more responsive.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On smaller Mac screens, Settings no longer extends behind the Dock. A Settings page taller than the screen now scrolls, and Editor › Completion has its own section so Editor › Behavior fits again (#898).</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.1.5</h2><span class="date">26 October 2026</span></div>
+        <div class="items">
+          <div class="item"><span class="badge new">New</span><p>The Mac table of contents sidebar reopens the way you left it after quitting.</p></div>
+          <div class="item"><span class="badge new">New</span><p>Settings on iPhone and iPad has a Close button, including on iPhone Duo&#x27;s outer display.</p></div>
+          <div class="item"><span class="badge new">New</span><p>On iPhone, the editor status stays above the keyboard shortcut bar again.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Settings on iPhone and iPad has a Close button in its top-right corner. On iPhone Duo&#x27;s outer display the sheet could not be closed (#867).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>With Translucent Window turned on, the iPhone and iPad tab bar no longer turns into one solid grey bar; only the active tab is highlighted (#868).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>On iPhone, the editor status (line, column) sits above the keyboard shortcut bar again instead of covering it while the software keyboard is open.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Quick Open stays responsive in large projects: deduplicating indexed files and ranking by recency no longer slow down with every file in the index.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Go to Symbol filters the symbols captured when it opens instead of rescanning the whole document on every keystroke.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The status bar&#x27;s line and word counts are computed off the main thread, so pausing while typing in larger documents no longer stalls the editor.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Markdown preview and log summary reuse compiled regular expressions instead of recompiling them per code block, table row, or line.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Folder Compare works on iPhone and iPad: Browse opens the Files folder picker, and tapping a changed file shows its diff in the editor.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The Folder Compare clear-folder button has a VoiceOver label and tooltip.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The Mac toolbar symbols have more room between them.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The outline sidebar builds its table of contents on a background thread, so pausing while typing in larger code files no longer stalls the editor.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>Quick Open loads recent files once when it opens instead of rereading them and resolving their bookmarks on every keystroke.</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>The Mac table of contents sidebar reopens in the state you left it after quitting, in every restored document tab, instead of always starting closed (#876).</p></div>
+          <div class="item"><span class="badge fixed">Fixed</span><p>New Mac setting, Suggest Words from System Dictionary: while typing plain text or Markdown, the editor suggests words from the macOS dictionary and your Text Replacements. Press Tab or Right Arrow to accept (#877).</p></div>
+          <div class="item"><span class="badge breaking">Breaking</span><p>None.</p></div>
+        </div>
+      </article>
+      <article class="release">
+        <div class="release-header"><h2>v2.1.3</h2><span class="date">25 October 2026</span></div>
         <div class="items">
           <div class="item"><span class="badge new">New</span><p>Scrolling with the mouse wheel or trackpad while the pointer is over the Mac minimap scrolls the editor.</p></div>
           <div class="item"><span class="badge fixed">Fixed</span><p>Dragging a selection past the left or right edge of a long unwrapped line on the Mac scrolls the editor sideways, so the text being selected stays visible (#854).</p></div>

@@ -429,7 +429,7 @@ extension ContentView {
         }
         let documentPath = viewModel.selectedTab?.fileURL?.standardizedFileURL.path ?? ""
         return [
-            "renderer-5",
+            "renderer-6",
             contentSignature,
             documentPath,
             markdownPreviewTemplate,
@@ -600,6 +600,7 @@ extension ContentView {
             runtimeFontSize: runtimeFontSize
         ))
         \(markdownPreviewRuntimePreviewScaleCSS(runtimeFontSize: runtimeFontSize))
+        \(MarkdownMathRenderer.stylesheet(for: bodyHTML))
         </style>
         </head>
         <body class="\(template)">
@@ -991,6 +992,7 @@ extension ContentView {
             backgroundStyle: .template,
             translucentBackgroundEnabled: false
         ))
+        \(MarkdownMathRenderer.stylesheet(for: bodyHTML))
         </style>
         </head>
         <body class="\(markdownPreviewTemplate) pdf-export\(modeClass)">
@@ -1198,6 +1200,13 @@ extension ContentView {
                 closeBlockquote()
             }
 
+            if let math = MarkdownMathRenderer.displayBlock(in: lines, at: lineIndex, quoted: isBlockquoteLine) {
+                closeParagraphAndInlineContainers()
+                result.append("<div class=\"markdown-math-display\">\(MarkdownMathRenderer.render(math.source, display: true))</div>")
+                lineIndex = math.nextLine
+                continue
+            }
+
             if let unordered = markdownUnorderedListItem(from: workingLine) {
                 flushParagraph()
                 if insideOrderedList {
@@ -1208,8 +1217,14 @@ extension ContentView {
                     result.append("<ul>")
                     insideUnorderedList = true
                 }
-                result.append(markdownListItemHTML(unordered, dialect: dialect))
-                lineIndex += 1
+                if let math = MarkdownMathRenderer.displayBlock(in: lines, at: lineIndex,
+                                                                quoted: isBlockquoteLine, firstLine: unordered) {
+                    result.append("<li><div class=\"markdown-math-display\">\(MarkdownMathRenderer.render(math.source, display: true))</div></li>")
+                    lineIndex = math.nextLine
+                } else {
+                    result.append(markdownListItemHTML(unordered, dialect: dialect))
+                    lineIndex += 1
+                }
                 continue
             }
 
@@ -1223,8 +1238,14 @@ extension ContentView {
                     result.append("<ol>")
                     insideOrderedList = true
                 }
-                result.append("<li>\(inlineMarkdownToHTML(ordered, dialect: dialect))</li>")
-                lineIndex += 1
+                if let math = MarkdownMathRenderer.displayBlock(in: lines, at: lineIndex,
+                                                                quoted: isBlockquoteLine, firstLine: ordered) {
+                    result.append("<li><div class=\"markdown-math-display\">\(MarkdownMathRenderer.render(math.source, display: true))</div></li>")
+                    lineIndex = math.nextLine
+                } else {
+                    result.append("<li>\(inlineMarkdownToHTML(ordered, dialect: dialect))</li>")
+                    lineIndex += 1
+                }
                 continue
             }
 
@@ -1309,7 +1330,7 @@ extension ContentView {
             ]
         case "python":
             return [
-                (#"#.*$"#, "comment"),
+                (#"(?<!&)#.*$"#, "comment"),
                 (#"&quot;[^&]*?&quot;|&#39;[^&]*?&#39;"#, "str"),
                 (#"\b(import|from|def|class|return|if|elif|else|for|while|try|except|raise|with|as|async|await|lambda|None|True|False)\b"#, "kw")
             ]
@@ -1333,7 +1354,7 @@ extension ContentView {
             ]
         case "shell":
             return [
-                (#"#.*$"#, "comment"),
+                (#"(?<!&)#.*$"#, "comment"),
                 (#"&quot;[^&]*?&quot;|&#39;[^&]*?&#39;"#, "str"),
                 (#"\b(cd|cp|mv|rm|git|npm|swift|xcodebuild|curl|grep|rg|find|mkdir|export|if|then|fi|for|do|done)\b"#, "kw")
             ]
@@ -1345,12 +1366,12 @@ extension ContentView {
             ]
         case "yaml":
             return [
-                (#"#.*$"#, "comment"),
+                (#"(?<!&)#.*$"#, "comment"),
                 (#"^\s*[\w.-]+(?=\s*:)"#, "key")
             ]
         case "ruby":
             return [
-                (#"#.*$"#, "comment"),
+                (#"(?<!&)#.*$"#, "comment"),
                 (#"&quot;[^&]*?&quot;|&#39;[^&]*?&#39;"#, "str"),
                 (#"\b(def|class|module|end|do|if|else|elsif|while|require|return|nil|true|false)\b"#, "kw")
             ]
@@ -1374,7 +1395,7 @@ extension ContentView {
             ]
         case "php":
             return [
-                (#"//.*$|#.*$"#, "comment"),
+                (#"//.*$|(?<!&)#.*$"#, "comment"),
                 (#"&quot;[^&]*?&quot;|&#39;[^&]*?&#39;"#, "str"),
                 (#"\b(namespace|use|function|class|public|private|protected|return|if|else|foreach|while|try|catch|throw|null|true|false)\b"#, "kw")
             ]
@@ -1392,12 +1413,32 @@ extension ContentView {
             let token: String
         }
         let fullRange = NSRange(escaped.startIndex..., in: escaped)
+        // A span boundary inside an entity such as &#39; splits it, so the
+        // preview shows the entity text instead of the character (#1082).
+        let entityRanges = cachedSyntaxRegex(pattern: #"&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z]+);"#)?
+            .matches(in: escaped, options: [], range: fullRange)
+            .map(\.range) ?? []
+        func isInsideEntity(_ offset: Int) -> Bool {
+            // Entity ranges are sorted and disjoint: find the last one starting before offset.
+            var low = 0
+            var high = entityRanges.count
+            while low < high {
+                let mid = (low + high) / 2
+                if entityRanges[mid].location < offset { low = mid + 1 } else { high = mid }
+            }
+            guard low > 0 else { return false }
+            return offset < NSMaxRange(entityRanges[low - 1])
+        }
+        func splitsEntity(_ range: NSRange) -> Bool {
+            isInsideEntity(range.location) || isInsideEntity(NSMaxRange(range))
+        }
         var selected: [HighlightRange] = []
         for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern.pattern, options: [.anchorsMatchLines]) else { continue }
+            guard let regex = cachedSyntaxRegex(pattern: pattern.pattern, options: [.anchorsMatchLines]) else { continue }
             for match in regex.matches(in: escaped, options: [], range: fullRange) {
                 guard match.range.location != NSNotFound,
                       match.range.length > 0,
+                      !splitsEntity(match.range),
                       !selected.contains(where: { NSIntersectionRange($0.range, match.range).length > 0 }) else {
                     continue
                 }
@@ -1645,23 +1686,26 @@ extension ContentView {
         var row = line.trimmingCharacters(in: .whitespaces)
         if row.hasPrefix("|") { row.removeFirst() }
         if row.hasSuffix("|") { row.removeLast() }
+        let math = MarkdownMathRenderer.protectInline(in: row)
         var cells: [String] = []
         var current = ""
         var isEscaped = false
-        for character in row {
+        for character in math.text {
             if isEscaped {
+                // Keep escaped dollars escaped, so cell rendering leaves them literal.
+                if character == "$" { current.append("\\") }
                 current.append(character)
                 isEscaped = false
             } else if character == "\\" {
                 isEscaped = true
             } else if character == "|" {
-                cells.append(current.trimmingCharacters(in: .whitespaces))
+                cells.append(math.restoringSource(in: current.trimmingCharacters(in: .whitespaces)))
                 current = ""
             } else {
                 current.append(character)
             }
         }
-        cells.append(current.trimmingCharacters(in: .whitespaces))
+        cells.append(math.restoringSource(in: current.trimmingCharacters(in: .whitespaces)))
         return cells
     }
 
@@ -1834,7 +1878,8 @@ extension ContentView {
     }
 
     nonisolated static func inlineMarkdownToHTML(_ text: String, dialect: MarkdownPreviewDialect = .gfm) -> String {
-        var html = restoreSafeInlineHTML(in: escapedHTML(text))
+        let math = MarkdownMathRenderer.protectInline(in: text)
+        var html = restoreSafeInlineHTML(in: escapedHTML(math.text))
         var codeSpans: [String] = []
         let codeSpanTokenPrefix = "%%CODESPAN"
         let codeSpanTokenSuffix = "%%"
@@ -1883,7 +1928,7 @@ extension ContentView {
                 with: codeHTML
             )
         }
-        return html
+        return math.restoring(in: html)
     }
 
     nonisolated static func replacingBareAutolinksOutsideTags(in html: String) -> String {
@@ -1951,7 +1996,7 @@ extension ContentView {
             .standardizedFileURL
         let basePath = baseDirectory.path.hasSuffix("/") ? baseDirectory.path : baseDirectory.path + "/"
         let pattern = #"(?i)(<(?:img|source)\b[^>]*\b(?:src|srcset)\s*=\s*[\"'])([^\"']+\.(?:svg|png|jpe?g|gif|webp|avif)(?:[?#][^\"']*)?)([\"'])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return html }
+        guard let regex = cachedSyntaxRegex(pattern: pattern) else { return html }
         let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html))
         guard !matches.isEmpty else { return html }
 
@@ -2017,7 +2062,7 @@ extension ContentView {
     }
 
     nonisolated static func markdownPreviewRegexMatches(_ text: String, pattern: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        guard let regex = cachedSyntaxRegex(pattern: pattern) else { return false }
         return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 

@@ -28,7 +28,7 @@ struct NeonVisionMacAppCommands: Commands {
 
     private static let languageOptions = [
         "swift", "python", "javascript", "typescript", "php", "java", "kotlin", "go", "ruby",
-        "rust", "cobol", "dotenv", "proto", "graphql", "rst", "nginx", "sql", "html", "typst",
+        "rust", "meierscript", "cobol", "dotenv", "proto", "graphql", "rst", "nginx", "sql", "html", "typst",
         "expressionengine", "css", "c", "cpp", "csharp", "objective-c", "json", "xml", "yaml",
         "toml", "nix", "eml", "csv", "ini", "vim", "log", "ipynb", "markdown", "tex", "bash", "zsh", "powershell",
         "standard", "plain"
@@ -86,6 +86,24 @@ struct NeonVisionMacAppCommands: Commands {
         guard let language = activeEditorViewModel().selectedTab?.language.lowercased() else { return false }
         return language == "json" || language == "jsonc" || language == "json5"
     }
+
+    /// JSON and XML tabs fold their objects, arrays, and elements.
+    private var selectedTabSupportsFolding: Bool {
+        guard let language = activeEditorViewModel().selectedTab?.language else { return false }
+        return StructureFoldSyntax.forLanguage(language) != nil
+    }
+
+    private var selectedTabIsMeierScript: Bool {
+        activeEditorViewModel().selectedTab?.language.lowercased() == MeierScriptLanguage.identifier
+    }
+
+#if !APP_STORE_BUILD
+    /// Run console language of the selected tab: MeierScript or a script
+    /// language with an interpreter (Python, shells, …).
+    private var selectedTabScriptLanguage: ScriptConsoleLanguage? {
+        activeEditorViewModel().selectedTab.flatMap { ScriptConsoleLanguage(languageID: $0.language) }
+    }
+#endif
 
     private func post(_ name: Notification.Name, object: Any? = nil) {
         postWindowCommand(name, object)
@@ -458,6 +476,50 @@ struct NeonVisionMacAppCommands: Commands {
             .keyboardShortcut(.downArrow, modifiers: [.option])
             .disabled(!hasSavableSelectedTab)
 
+            Button("Toggle Comment") {
+                post(.transformSelectedLinesRequested, object: EditorLineTransform.toggleComment.rawValue)
+            }
+            .keyboardShortcut("/", modifiers: [.command])
+            .disabled(!hasSavableSelectedTab)
+
+            Button("Duplicate Line") {
+                post(.transformSelectedLinesRequested, object: EditorLineTransform.duplicate.rawValue)
+            }
+            .keyboardShortcut(.downArrow, modifiers: [.command, .option, .shift])
+            .disabled(!hasSavableSelectedTab)
+
+            Button("Delete Line") {
+                post(.transformSelectedLinesRequested, object: EditorLineTransform.delete.rawValue)
+            }
+            .keyboardShortcut("k", modifiers: [.command, .shift])
+            .disabled(!hasSavableSelectedTab)
+
+            Divider()
+
+            Button("Fold") {
+                post(.editorFoldCommandRequested, object: EditorFoldCommand.fold.rawValue)
+            }
+            .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+            .disabled(!selectedTabSupportsFolding)
+
+            Button("Unfold") {
+                post(.editorFoldCommandRequested, object: EditorFoldCommand.unfold.rawValue)
+            }
+            .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+            .disabled(!selectedTabSupportsFolding)
+
+            Button("Fold All") {
+                post(.editorFoldCommandRequested, object: EditorFoldCommand.foldAll.rawValue)
+            }
+            .keyboardShortcut(.leftArrow, modifiers: [.command, .option, .shift])
+            .disabled(!selectedTabSupportsFolding)
+
+            Button("Unfold All") {
+                post(.editorFoldCommandRequested, object: EditorFoldCommand.unfoldAll.rawValue)
+            }
+            .keyboardShortcut(.rightArrow, modifiers: [.command, .option, .shift])
+            .disabled(!selectedTabSupportsFolding)
+
             Divider()
 
             Button("Toggle Vim Mode") {
@@ -502,6 +564,27 @@ struct NeonVisionMacAppCommands: Commands {
                 post(.combineJSONLinesRequested)
             }
             .disabled(!selectedTabIsJSON)
+
+#if !APP_STORE_BUILD
+            Divider()
+
+            Button(LocalizedStringKey(selectedTabIsMeierScript ? "Run MeierScript" : "Run Script")) {
+                post(.runMeierScriptRequested)
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(selectedTabScriptLanguage == nil)
+
+            Button(LocalizedStringKey(selectedTabIsMeierScript ? "Check MeierScript Syntax" : "Check Script Syntax")) {
+                post(.checkMeierScriptSyntaxRequested)
+            }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(selectedTabScriptLanguage?.supportsSyntaxCheck != true)
+
+            Button(LocalizedStringKey(selectedTabIsMeierScript ? "Show or Hide MeierScript Console" : "Show or Hide Run Console")) {
+                post(.toggleMeierScriptConsoleRequested)
+            }
+            .disabled(selectedTabScriptLanguage == nil)
+#endif
 
             Divider()
 
@@ -575,6 +658,15 @@ struct NeonVisionMacAppCommands: Commands {
             Button("Show Welcome Tour") {
                 post(.showWelcomeTourRequested)
             }
+
+            Button("MeierScript Help…") {
+                post(.showEditorHelpRequested, object: MeierScriptHelp.sectionKey)
+            }
+#if !APP_STORE_BUILD
+            Button("Run Scripts Help…") {
+                post(.showEditorHelpRequested, object: ScriptRunHelp.sectionKey)
+            }
+#endif
 
             Divider()
 
@@ -688,6 +780,10 @@ struct NeonVisionMacAppCommands: Commands {
             let anthropicToken = SecureTokenStore.token(for: .anthropic)
             let openCodeGoToken = SecureTokenStore.token(for: .openCodeGo)
             let openCodeGoModel = UserDefaults.standard.string(forKey: "OpenCodeGoModelID") ?? OpenCodeGoConfig.defaultModel
+            let cheaperInferenceToken = SecureTokenStore.token(for: .cheaperInference)
+            let cheaperInferenceModel = UserDefaults.standard.string(forKey: "CheaperInferenceModelID") ?? CheaperInferenceConfig.defaultModel
+            let apiRouteToken = SecureTokenStore.token(for: .apiRoute)
+            let apiRouteModel = UserDefaults.standard.string(forKey: APIRouteConfig.modelDefaultsKey) ?? APIRouteConfig.defaultModel
             let customToken = SecureTokenStore.token(for: .customProvider)
             let customBaseURL = UserDefaults.standard.string(forKey: CustomProviderConfig.baseURLDefaultsKey) ?? ""
             let customModel = UserDefaults.standard.string(forKey: CustomProviderConfig.modelDefaultsKey) ?? ""
@@ -721,6 +817,18 @@ struct NeonVisionMacAppCommands: Commands {
                     return AIClientFactory.makeClient(for: .openCodeGo,
                                                       openCodeGoKeyProvider: { openCodeGoToken },
                                                       openCodeGoModelProvider: { openCodeGoModel })
+                }
+                if !cheaperInferenceToken.isEmpty {
+                    providerLabel = "Cheaper Inference"
+                    return AIClientFactory.makeClient(for: .cheaperInference,
+                                                      cheaperInferenceKeyProvider: { cheaperInferenceToken },
+                                                      cheaperInferenceModelProvider: { cheaperInferenceModel })
+                }
+                if !apiRouteToken.isEmpty {
+                    providerLabel = "API Route"
+                    return AIClientFactory.makeClient(for: .apiRoute,
+                                                      apiRouteKeyProvider: { apiRouteToken },
+                                                      apiRouteModelProvider: { apiRouteModel })
                 }
                 if !customBaseURL.isEmpty && !customModel.isEmpty {
                     providerLabel = "Custom Provider"
@@ -795,6 +903,7 @@ struct NeonVisionMacAppCommands: Commands {
         case "ipynb": return "Jupyter Notebook"
         case "tex": return "TeX"
         case "typst": return "Typst"
+        case "meierscript": return "MeierScript"
         case "html": return "HTML"
         case "expressionengine": return "ExpressionEngine"
         case "css": return "CSS"

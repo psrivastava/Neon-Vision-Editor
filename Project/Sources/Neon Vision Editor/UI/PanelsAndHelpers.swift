@@ -2789,15 +2789,15 @@ struct WelcomeTourView: View {
 
     private let pages: [TourPage] = [
         TourPage(
-            title: "What’s New in v2.1.3",
-            subtitle: "Release highlights for v2.1.3.",
+            title: "What’s New in v2.2.7",
+            subtitle: "Release highlights for v2.2.7.",
             bullets: [
-                "Text Selection: Select long, unwrapped lines on the Mac by dragging: the editor now scrolls sideways to follow the selection.",
-                "Markdown Formatting: The Mac Markdown formatting bar is back in the editor's top-right corner with all its buttons.",
-                "Minimap Scrolling: Scroll the editor from the Mac minimap with the mouse wheel or trackpad.",
-                "Minimap Scrolling: Scrolling with the mouse wheel or trackpad while the pointer is over the Mac minimap scrolls the editor.",
-                "Text Selection: Dragging a selection past the left or right edge of a long unwrapped line on the Mac scrolls the editor sideways, so the…",
-                "Markdown Formatting: The Mac Markdown formatting bar sits in the editor's top-right corner again, shows all its buttons when there is room, and…"
+                "Editor Improvements: Line commands such as Join Lines, Delete Line, Toggle Comment and Sort Lines change only the lines you selected. Before…",
+                "Workflow Refinements: The Copy button on Markdown preview code blocks works, and single quotes in those code blocks show correctly.",
+                "Performance Updates: On the Mac, closing restored tabs no longer quits the app, and folders you expanded in the project sidebar stay expanded…",
+                "Usability Updates: Toggle Comment (⌘/), Duplicate Line (⌥⇧⌘↓) and Delete Line (⇧⌘K) in the Mac Editor menu and on the iPad keyboard.",
+                "Table of Contents: The table of contents sidebar can sit on the right of the editor on the Mac, and its text size can be changed.",
+                "Workflow Refinements: The Copy button on a code block in the Markdown preview copies the code to the clipboard. Before, it did nothing…"
             ],
             iconName: "sparkles.rectangle.stack",
             colors: [Color(red: 0.40, green: 0.28, blue: 0.90), Color(red: 0.96, green: 0.46, blue: 0.55)],
@@ -4062,6 +4062,17 @@ struct SupportPromptSheetView: View {
     }
 }
 
+/// MeierScript part of the editor help. Texts are localized because
+/// colleagues using SidUI/MessageBox read this instead of the documentation.
+enum MeierScriptHelp {
+    static let sectionKey = "meierscript"
+}
+
+/// Run console help for script languages with an installed interpreter.
+enum ScriptRunHelp {
+    static let sectionKey = "runscripts"
+}
+
 struct EditorHelpView: View {
     @Environment(\.colorScheme) private var colorScheme
 
@@ -4094,6 +4105,7 @@ struct EditorHelpView: View {
 
     private struct HelpSection: Identifiable {
         let id = UUID()
+        var key: String? = nil
         let title: String
         let iconName: String
         let items: [HelpItem]
@@ -4134,6 +4146,74 @@ struct EditorHelpView: View {
         currentToolbarPreset == .custom
             ? ToolbarActionSelection.orderedIDs(from: toolbarCustomFiveIDsIOS, fallback: [])
             : currentToolbarPreset.mobileIDs
+#endif
+    }
+
+    private static func meierScriptItem(_ title: String, _ description: String, mac: String = "None",
+                                        icon: String) -> HelpItem {
+        HelpItem(title: NSLocalizedString(title, comment: "MeierScript help title"),
+                 description: NSLocalizedString(description, comment: "MeierScript help description"),
+                 shortcutMac: mac, shortcutPad: "None", iconName: icon)
+    }
+
+    private static var meierScriptSection: HelpSection {
+        var items = [
+            meierScriptItem("MeierScript Files",
+                            "Files ending in .meierscript open as MeierScript with syntax highlighting. Use Language > MeierScript for other files.",
+                            icon: "doc.text"),
+        ]
+#if os(macOS)
+        items += [
+            meierScriptItem("MeierScript Completion",
+                            "After two letters, keywords, built-in functions and names from the document appear below the caret. Tab or Right Arrow accepts, Esc closes.",
+                            mac: "Tab", icon: "text.badge.plus"),
+        ]
+#endif
+#if os(macOS) && !APP_STORE_BUILD
+        items += [
+            meierScriptItem("Run MeierScript",
+                            "Runs the script as it is in the editor with the meierscript tool from SidUI Editor or SidUI Viewer. Output appears on the left, errors on the right.",
+                            mac: "Cmd+R", icon: "play.fill"),
+            meierScriptItem("Check MeierScript Syntax",
+                            "Parses the script without running any line. Click the error in the status bar to jump to its line.",
+                            mac: "Shift+Cmd+R", icon: "checkmark.seal"),
+            meierScriptItem("Auto-Check and Auto-Run",
+                            "Auto-Check tests the syntax after each pause in typing. Auto-Run, off by default, also runs the script; avoid it for scripts that change files or settings.",
+                            icon: "arrow.triangle.2.circlepath"),
+            meierScriptItem("MeierScript Errors",
+                            "The tool reports the first token it did not expect, so a missing \")\" often points to the next line. Runtime errors appear only when the script runs.",
+                            icon: "exclamationmark.triangle"),
+            meierScriptItem("Scripts in the Sandbox",
+                            "Scripts run with Neon Vision Editor's permissions: writeFile, readFile and runCommand reach only places the app may access, and readLine returns nil.",
+                            icon: "lock.shield"),
+        ]
+#endif
+        return HelpSection(key: MeierScriptHelp.sectionKey, title: "MeierScript", iconName: "scroll", items: items)
+    }
+
+    /// Mac direct-download builds only: the App Store build has no run console.
+    private static var runScriptsSections: [HelpSection] {
+#if os(macOS) && !APP_STORE_BUILD
+        let items = [
+            meierScriptItem("Run Scripts",
+                            "Python, JavaScript, Ruby, Perl, PHP, Lua, R, Bash, Zsh, Fish, PowerShell and Swift files run with an interpreter installed on your Mac, for example with Homebrew or the Xcode Command Line Tools. Output appears on the left, errors on the right.",
+                            mac: "Cmd+R", icon: "play.fill"),
+            meierScriptItem("Check Script Syntax",
+                            "Checks the syntax without running the script, where the interpreter offers a check. Click the error in the status bar to jump to its line.",
+                            mac: "Shift+Cmd+R", icon: "checkmark.seal"),
+            meierScriptItem("Run Console",
+                            "The console opens when you run a script and stays hidden otherwise. Auto-Check and Auto-Run work as for MeierScript. Python uses the interpreter set in Settings or a .venv next to the file.",
+                            icon: "rectangle.bottomthird.inset.filled"),
+            meierScriptItem("Scripts and Permissions",
+                            "Scripts run with Neon Vision Editor's permissions and reach only files the app may access. Unsaved edits run as they are in the editor.",
+                            icon: "lock.shield"),
+            meierScriptItem("Working Directory",
+                            "A script starts in the folder of its file, shown in the console toolbar, so relative paths such as data.csv are read from there. A new document that was never saved starts in the app's own folder.",
+                            icon: "folder"),
+        ]
+        return [HelpSection(key: ScriptRunHelp.sectionKey, title: "Run Scripts", iconName: "play.rectangle", items: items)]
+#else
+        return []
 #endif
     }
 
@@ -4257,6 +4337,7 @@ struct EditorHelpView: View {
                 HelpItem(title: "Hide Keyboard", description: "Dismiss the on-screen keyboard on iPhone and iPad.", shortcutMac: "None", shortcutPad: "None", iconName: "keyboard.chevron.compact.down")
             ]
         ),
+        Self.meierScriptSection,
         HelpSection(
             title: "App Controls",
             iconName: "gearshape",
@@ -4270,25 +4351,34 @@ struct EditorHelpView: View {
                 HelpItem(title: "Bracket Helper Bar", description: "Show or hide the macOS bracket helper bar.", shortcutMac: "None", shortcutPad: "None", iconName: "curlybraces")
             ]
         )
-    ]
+    ] + Self.runScriptsSections
 
+    /// Key of a section to scroll to when the help opens, such as `MeierScriptHelp.sectionKey`.
+    var focusSectionKey: String? = nil
     let onDismiss: () -> Void
 
     var body: some View {
         NavigationStack {
             GeometryReader { proxy in
                 let compact = proxy.size.width < 560
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: compact ? 18 : 22) {
-                        header(compact: compact)
+                ScrollViewReader { reader in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: compact ? 18 : 22) {
+                            header(compact: compact)
 
-                        sectionView(toolbarPresetSection, compact: compact)
+                            sectionView(toolbarPresetSection, compact: compact)
 
-                        ForEach(sections) { section in
-                            sectionView(section, compact: compact)
+                            ForEach(sections) { section in
+                                sectionView(section, compact: compact)
+                                    .id(section.key ?? section.id.uuidString)
+                            }
                         }
+                        .padding(compact ? 16 : 24)
                     }
-                    .padding(compact ? 16 : 24)
+                    .onAppear {
+                        guard let focusSectionKey else { return }
+                        DispatchQueue.main.async { reader.scrollTo(focusSectionKey, anchor: .top) }
+                    }
                 }
             }
             .toolbar {
@@ -4481,6 +4571,8 @@ extension Notification.Name {
     static let keyboardAccessoryBarVisibilityChanged = Notification.Name("keyboardAccessoryBarVisibilityChanged")
     static let keyboardAccessoryActionRequested = Notification.Name("keyboardAccessoryActionRequested")
     static let moveSelectedLinesRequested = Notification.Name("moveSelectedLinesRequested")
+    static let transformSelectedLinesRequested = Notification.Name("transformSelectedLinesRequested")
+    static let editorFoldCommandRequested = Notification.Name("editorFoldCommandRequested")
     static let showUpdaterRequested = Notification.Name("showUpdaterRequested")
     static let showSettingsRequested = Notification.Name("showSettingsRequested")
     static let closeSelectedTabRequested = Notification.Name("closeSelectedTabRequested")
@@ -4496,6 +4588,9 @@ extension Notification.Name {
     static let convertTextToMarkdownRequested = Notification.Name("convertTextToMarkdownRequested")
     static let structureTextAsJSONRequested = Notification.Name("structureTextAsJSONRequested")
     static let showIntegratedTerminalRequested = Notification.Name("showIntegratedTerminalRequested")
+    static let runMeierScriptRequested = Notification.Name("runMeierScriptRequested")
+    static let checkMeierScriptSyntaxRequested = Notification.Name("checkMeierScriptSyntaxRequested")
+    static let toggleMeierScriptConsoleRequested = Notification.Name("toggleMeierScriptConsoleRequested")
     static let toggleCodeMinimapRequested = Notification.Name("toggleCodeMinimapRequested")
     static let toggleFocusModeRequested = Notification.Name("toggleFocusModeRequested")
     static let editorViewportDidChange = Notification.Name("editorViewportDidChange")
@@ -4518,6 +4613,51 @@ struct InAppChangelogView: View {
     }
 
     private let releases: [Release] = [
+        Release(id: "2.2.7", version: "2.2.7", date: "2026-11-24", highlights: [
+            "Line commands such as Join Lines, Delete Line, Toggle Comment and Sort Lines change only the lines you selected. Before, they could rewrite the whole document.",
+            "The Copy button on Markdown preview code blocks works, and single quotes in those code blocks show correctly.",
+            "On the Mac, closing restored tabs no longer quits the app, and folders you expanded in the project sidebar stay expanded when you open a file."
+        ]),
+        Release(id: "2.2.6", version: "2.2.6", date: "2026-11-19", highlights: [
+            "On the Mac, the app no longer quits when a narrow window moves toolbar buttons into the overflow menu.",
+            "On iPhone and iPad, Choose… next to the editor font opens the system font picker, with previews and search.",
+            "On iPhone and iPad, any face of an installed font, such as a bold or a light weight, can be the editor font."
+        ]),
+        Release(id: "2.2.5", version: "2.2.5", date: "2026-11-18", highlights: [
+            "On iPhone and iPad, JSON objects and arrays and XML elements can be folded with a tap next to the line number.",
+            "Compare and the Git panel can ignore whitespace, so changes in indentation or spacing alone stay hidden.",
+            "On macOS 14 Sonoma, the app opens again instead of crashing at launch."
+        ]),
+        Release(id: "2.2.4", version: "2.2.4", date: "2026-11-14", highlights: [
+            "On the Mac, JSON objects and arrays and XML elements can be folded, so large files read as an outline.",
+            "Large files stay responsive while you edit and scroll after the first change.",
+            "Find and Go to Line open the folds they land in, and copying across a fold includes the hidden lines."
+        ]),
+        Release(id: "2.2.3", version: "2.2.3", date: "2026-11-13", highlights: [
+            "MeierScript functions complete as calls with their parameters, such as print(string), with the first parameter selected.",
+            "An optional setting lets Return accept the selected suggestion from the completion list, as in Xcode.",
+            "On the Mac, pasting a long text shows it right away instead of an empty editor until you scroll."
+        ]),
+        Release(id: "2.2.2", version: "2.2.2", date: "2026-11-13", highlights: [
+            "MeierScript files get syntax highlighting and, on the Mac, suggestions for keywords, built-in functions and names.",
+            "In the Mac version from GitHub, a run console runs MeierScript, Python, JavaScript, Ruby, PHP, Lua, R, shell and Swift files.",
+            "On iPhone, a Hide Keyboard button above the keyboard closes it without scrolling the document."
+        ]),
+        Release(id: "2.2.0", version: "2.2.0", date: "2026-11-09", highlights: [
+            "On iPhone Duo, a preview next to the editor starts at the fold, so the document and preview each get one half.",
+            "The iPhone app updates Apple Watch only when your status changes, and network files aren't checked in the background.",
+            "API Route is available as an optional AI provider."
+        ]),
+        Release(id: "2.1.7", version: "2.1.7", date: "2026-11-07", highlights: [
+            "On the Mac, words from the macOS dictionary and your Text Replacements appear in a list below the caret as you type.",
+            "Markdown previews and PDF exports show TeX formulas offline, using a bundled copy of KaTeX.",
+            "Typing in large documents on iPhone and iPad is faster, with far less delay per keystroke in files over 1 MB."
+        ]),
+        Release(id: "2.1.5", version: "2.1.5", date: "2026-10-26", highlights: [
+            "Finish words on the Mac from the macOS dictionary and your Text Replacements by pressing Tab.",
+            "Quick Open, Go to Symbol, and the outline no longer rescan your project or document on every keystroke.",
+            "Compare two folders on iPhone and iPad, and open a changed file's diff in the editor."
+        ]),
         Release(id: "2.1.3", version: "2.1.3", date: "2026-10-25", highlights: [
             "Select long, unwrapped lines on the Mac by dragging: the editor now scrolls sideways to follow the selection.",
             "The Mac Markdown formatting bar is back in the editor's top-right corner with all its buttons.",
@@ -4683,8 +4823,16 @@ enum EditorCommandUserInfo {
     nonisolated static let replacementRanges = "replacementRanges"
     nonisolated static let replacementTexts = "replacementTexts"
     nonisolated static let bracketToken = "bracketToken"
+    nonisolated static let language = "language"
     nonisolated static let sourceTextView = "sourceTextView"
     nonisolated static let completionContext = "completionContext"
+    nonisolated static let completionNextCharacter = "completionNextCharacter"
+    nonisolated static let completionCandidates = "completionCandidates"
+    nonisolated static let completionWordPrefix = "completionWordPrefix"
+    nonisolated static let completionPrefixReplacements = "completionPrefixReplacements"
+    /// Accepting the completion selects the first argument of the inserted
+    /// call, such as `string` in `print(string)`.
+    nonisolated static let completionSelectsCallArgument = "completionSelectsCallArgument"
     nonisolated static let completionCaretOffset = "completionCaretOffset"
     static let updaterCheckNow = "updaterCheckNow"
 }
@@ -4725,8 +4873,11 @@ final class WindowViewModelRegistry {
         return nil
     }
 
-    func activeViewModel() -> EditorViewModel? {
-        viewModel(for: NSApp.keyWindow?.windowNumber ?? NSApp.mainWindow?.windowNumber)
+    /// `NSApp` is still nil while SwiftUI builds the app's scenes at launch on macOS 14,
+    /// so it must not be force-unwrapped here (#1042).
+    func activeViewModel(in application: NSApplication? = NSApp) -> EditorViewModel? {
+        guard let application else { return nil }
+        return viewModel(for: application.keyWindow?.windowNumber ?? application.mainWindow?.windowNumber)
     }
 
     func externalOpenTarget(for url: URL?, currentDesktopOnly: Bool,
@@ -5036,3 +5187,4 @@ struct WelcomeTourWindowPresenter: NSViewRepresentable {
     }
 }
 #endif
+

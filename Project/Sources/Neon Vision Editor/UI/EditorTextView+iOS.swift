@@ -34,6 +34,23 @@ nonisolated func iPadShiftScrollFontSizeDelta(contentOffsetDeltaY: CGFloat) -> C
     -contentOffsetDeltaY * 0.04
 }
 
+enum EditorTouchSelectionPolicy {
+    /// UIKit can report a tap's selection change just after the touch ends.
+    static let trailingTouchWindow: TimeInterval = 0.35
+
+    static func isTouchDriven(
+        activeTouchCount: Int,
+        secondsSinceLastTouchEnded: TimeInterval,
+        isTracking: Bool,
+        hasActiveGesture: Bool
+    ) -> Bool {
+        activeTouchCount > 0 ||
+            isTracking ||
+            hasActiveGesture ||
+            (secondsSinceLastTouchEnded >= 0 && secondsSinceLastTouchEnded < trailingTouchWindow)
+    }
+}
+
 #if os(iOS)
 enum EditorPointerSelectionPolicy {
     static func shouldEnableTextDragInteraction(for idiom: UIUserInterfaceIdiom) -> Bool {
@@ -140,6 +157,8 @@ enum EditorLargeTextFormatting {
 
 class EditorInputTextView: UITextView {
     static let keyboardToolbarHeight: CGFloat = 46
+    /// Width of the iPhone bar that holds only Hide Keyboard (snippet bar off).
+    static let dismissOnlyKeyboardToolbarWidth: CGFloat = 76
     var onConfiguredAppShortcut: ((EditorShortcutAction) -> Void)?
     private struct NoWrapWidthCache {
         let revision: Int
@@ -161,6 +180,8 @@ class EditorInputTextView: UITextView {
     weak var editorContainer: LineNumberedTextViewContainer?
     private var preferredTextContainerWidth: CGFloat = 0
     private var textMetricsRevision = 0
+    private(set) var textContentRevision = 0
+    private var nativeTextCache: (revision: Int, text: String)?
     private var noWrapWidthCache: NoWrapWidthCache?
     private var lineStartCache: (revision: Int, offsets: [Int])?
     private var activeShiftPressIdentifiers: Set<ObjectIdentifier> = []
@@ -181,6 +202,52 @@ class EditorInputTextView: UITextView {
 #endif
     var isHardwareKeyboardShiftPressed: Bool {
         !activeShiftPressIdentifiers.isEmpty
+    }
+    /// JSON and XML folding; inactive until the editor sets a fold syntax.
+    /// Lazy because `init(usingTextLayoutManager:)` (the segmented long-line
+    /// editor) skips Swift's stored-property initializers.
+    private(set) lazy var structureFolding: StructureFoldController = {
+        let controller = StructureFoldController()
+        controller.attach(to: self)
+        return controller
+    }()
+    private var activeDirectTouchCount = 0
+    private var lastDirectTouchEndUptime: TimeInterval = -.infinity
+
+    /// True while a finger places or drags the caret (tap, loupe, selection
+    /// handles) and briefly after it lifts. Selection changes made this way
+    /// must not scroll the text: moving the content under the finger makes
+    /// the next tap or drag land on a different character (#770, #1036).
+    var isSelectionDrivenByTouch: Bool {
+        EditorTouchSelectionPolicy.isTouchDriven(
+            activeTouchCount: activeDirectTouchCount,
+            secondsSinceLastTouchEnded: ProcessInfo.processInfo.systemUptime - lastDirectTouchEndUptime,
+            isTracking: isTracking,
+            hasActiveGesture: gestureRecognizers?.contains {
+                // Pencil hover is not a touch and must not hide keyboard moves.
+                !($0 is UIHoverGestureRecognizer) && ($0.state == .began || $0.state == .changed)
+            } ?? false
+        )
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        activeDirectTouchCount += touches.count
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        endDirectTouches(touches.count)
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        endDirectTouches(touches.count)
+        super.touchesCancelled(touches, with: event)
+    }
+
+    private func endDirectTouches(_ count: Int) {
+        activeDirectTouchCount = max(0, activeDirectTouchCount - count)
+        lastDirectTouchEndUptime = ProcessInfo.processInfo.systemUptime
     }
     var markdownFormattingEnabled: Bool = false
 
@@ -324,6 +391,46 @@ class EditorInputTextView: UITextView {
     }
 #endif
 
+    /// Native copy of the buffer for whole-document comparisons and scans.
+    /// `UITextView.text` bridges lazily, so Swift reads it one character at a
+    /// time through Objective-C. The copy is rebuilt at most once per edit.
+    var nativeTextSnapshot: String {
+        if let nativeTextCache, nativeTextCache.revision == textContentRevision {
+            return nativeTextCache.text
+        }
+        let storageText = textStorage.string as NSString
+        let length = storageText.length
+        let snapshot: String
+        if length == 0 {
+            snapshot = ""
+        } else {
+            snapshot = withUnsafeTemporaryAllocation(of: unichar.self, capacity: length) { buffer in
+                storageText.getCharacters(buffer.baseAddress!, range: NSRange(location: 0, length: length))
+                return String(decoding: buffer, as: UTF16.self)
+            }
+        }
+        nativeTextCache = (textContentRevision, snapshot)
+        return snapshot
+    }
+
+    private func observeTextContentEdits() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleTextStorageDidProcessEditing(_:)),
+            name: NSTextStorage.didProcessEditingNotification,
+            object: textStorage
+        )
+    }
+
+    @objc private func handleTextStorageDidProcessEditing(_ notification: Notification) {
+        guard textStorage.editedMask.contains(.editedCharacters) else { return }
+        textContentRevision &+= 1
+        structureFolding.textStorageDidEditCharacters(
+            editedRange: textStorage.editedRange,
+            changeInLength: textStorage.changeInLength
+        )
+    }
+
     func invalidateTextMetrics() {
         textMetricsRevision &+= 1
         noWrapWidthCache = nil
@@ -381,6 +488,8 @@ class EditorInputTextView: UITextView {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        // A key press ends the trailing touch window: its caret moves keep context.
+        lastDirectTouchEndUptime = -.infinity
         for press in presses where press.key?.modifierFlags.contains(.shift) == true {
             activeShiftPressIdentifiers.insert(ObjectIdentifier(press))
         }
@@ -435,6 +544,21 @@ class EditorInputTextView: UITextView {
             }
         }
     }
+    /// Caret location of a line reached by navigation (for example a table of
+    /// contents entry) without focusing the editor. The current-line overlay
+    /// marks that line until the caret moves, since UIKit draws neither the
+    /// caret nor the selection while the text view is not first responder.
+    var navigationHighlightLocation: Int? {
+        didSet {
+            if oldValue != navigationHighlightLocation {
+                currentLineHighlightOverlayView?.setNeedsDisplay()
+            }
+        }
+    }
+    var isAtNavigationHighlight: Bool {
+        guard let navigationHighlightLocation else { return false }
+        return selectedRange == NSRange(location: navigationHighlightLocation, length: 0)
+    }
     var matchingBracketHighlightRanges: [NSRange] = [] {
         didSet {
             if oldValue != matchingBracketHighlightRanges {
@@ -443,7 +567,7 @@ class EditorInputTextView: UITextView {
         }
     }
 
-    fileprivate func makeKeyboardAccessoryView(isEditorOverlay: Bool = false) -> UIView {
+    func makeKeyboardAccessoryView(isEditorOverlay: Bool = false, dismissOnly: Bool = false) -> UIView {
 #if os(iOS)
         let liquidGlassEnabled = IOSAdaptiveChromePreference.isEnabled()
         let usesNativeGlass: Bool
@@ -500,7 +624,7 @@ class EditorInputTextView: UITextView {
         stack.alignment = .center
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let accessoryActions = keyboardShortcutAccessoryEnabled
+        let accessoryActions = keyboardShortcutAccessoryEnabled && !dismissOnly
             ? KeyboardAccessoryAction.configuredActions(
                 rawValue: UserDefaults.standard.string(forKey: KeyboardAccessoryAction.storageKey)
             ) : []
@@ -522,7 +646,7 @@ class EditorInputTextView: UITextView {
             stack.addArrangedSubview(divider)
         }
 
-        for token in bracketTokens {
+        for token in dismissOnly ? [] : bracketTokens {
             let button = UIButton(type: .system)
             button.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 15, weight: .semibold)
             button.accessibilityIdentifier = token
@@ -554,6 +678,25 @@ class EditorInputTextView: UITextView {
         glass.contentView.addSubview(scroll)
         scroll.addSubview(stack)
 
+        // The iPhone keyboard has no dismiss key and the editor toolbar is
+        // hidden while it is up, so the in-editor bar keeps a fixed way out.
+        let dismissButton = isEditorOverlay ? UIButton(type: .system) : nil
+        if let dismissButton {
+            dismissButton.accessibilityIdentifier = "keyboard-hide"
+            dismissButton.accessibilityLabel = NSLocalizedString("Hide Keyboard", comment: "Keyboard accessory button that dismisses the software keyboard")
+            dismissButton.setImage(UIImage(systemName: "keyboard.chevron.compact.down"), for: .normal)
+            dismissButton.tintColor = .label
+            dismissButton.translatesAutoresizingMaskIntoConstraints = false
+            dismissButton.addTarget(self, action: #selector(dismissKeyboardFromAccessory), for: .touchUpInside)
+            glass.contentView.addSubview(dismissButton)
+            NSLayoutConstraint.activate([
+                dismissButton.trailingAnchor.constraint(equalTo: glass.contentView.trailingAnchor, constant: -10),
+                dismissButton.centerYAnchor.constraint(equalTo: glass.contentView.centerYAnchor),
+                dismissButton.widthAnchor.constraint(equalToConstant: 36),
+                dismissButton.heightAnchor.constraint(equalTo: glass.contentView.heightAnchor)
+            ])
+        }
+
         NSLayoutConstraint.activate([
             host.heightAnchor.constraint(equalToConstant: Self.keyboardToolbarHeight),
 
@@ -563,7 +706,10 @@ class EditorInputTextView: UITextView {
             glass.bottomAnchor.constraint(equalTo: host.bottomAnchor, constant: -2),
 
             scroll.leadingAnchor.constraint(equalTo: glass.contentView.leadingAnchor, constant: 10),
-            scroll.trailingAnchor.constraint(equalTo: glass.contentView.trailingAnchor, constant: -10),
+            scroll.trailingAnchor.constraint(
+                equalTo: dismissButton?.leadingAnchor ?? glass.contentView.trailingAnchor,
+                constant: dismissButton == nil ? -10 : -4
+            ),
             scroll.topAnchor.constraint(equalTo: glass.contentView.topAnchor, constant: 4),
             scroll.bottomAnchor.constraint(equalTo: glass.contentView.bottomAnchor, constant: -4),
 
@@ -603,6 +749,7 @@ class EditorInputTextView: UITextView {
         }
         #endif
         syncVimModeFromDefaults()
+        observeTextContentEdits()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleVimModeStateDidChange(_:)),
@@ -620,6 +767,7 @@ class EditorInputTextView: UITextView {
         }
         #endif
         syncVimModeFromDefaults()
+        observeTextContentEdits()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleVimModeStateDidChange(_:)),
@@ -640,6 +788,13 @@ class EditorInputTextView: UITextView {
         addGestureRecognizer(tap)
         accessibilityCustomActions = [UIAccessibilityCustomAction(
             name: "Select Line", target: self, selector: #selector(selectCurrentLogicalLine))]
+    }
+
+    /// VoiceOver cannot reach the gutter chevrons or ⋯ markers, so the
+    /// rotor's Actions list carries the fold commands for JSON and XML.
+    override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+        get { (super.accessibilityCustomActions ?? []) + structureFolding.accessibilityActions() }
+        set { super.accessibilityCustomActions = newValue }
     }
 
     @objc private func selectTappedLine(_ gesture: UITapGestureRecognizer) {
@@ -781,6 +936,10 @@ class EditorInputTextView: UITextView {
         return resigned
     }
 
+    @objc private func dismissKeyboardFromAccessory() {
+        _ = resignFirstResponder()
+    }
+
     @objc private func performKeyboardAccessoryAction(_ sender: UIButton) {
         guard let rawValue = sender.accessibilityIdentifier,
               KeyboardAccessoryAction(rawValue: rawValue.replacingOccurrences(of: "keyboard-accessory-", with: "")) != nil else { return }
@@ -903,6 +1062,34 @@ class EditorInputTextView: UITextView {
             action: #selector(moveLineDownFromHardwareKeyboard)
         )
         moveLineDownCommand.discoverabilityTitle = "Move Line Down"
+        let toggleCommentCommand = UIKeyCommand(
+            input: "/",
+            modifierFlags: .command,
+            action: #selector(toggleCommentFromHardwareKeyboard)
+        )
+        toggleCommentCommand.discoverabilityTitle = NSLocalizedString("Toggle Comment", comment: "Editor line command")
+        let duplicateLineCommand = UIKeyCommand(
+            input: UIKeyCommand.inputDownArrow,
+            modifierFlags: [.command, .alternate, .shift],
+            action: #selector(duplicateLineFromHardwareKeyboard)
+        )
+        duplicateLineCommand.discoverabilityTitle = NSLocalizedString("Duplicate Line", comment: "Editor line command")
+        let deleteLineCommand = UIKeyCommand(
+            input: "k",
+            modifierFlags: [.command, .shift],
+            action: #selector(deleteLineFromHardwareKeyboard)
+        )
+        deleteLineCommand.discoverabilityTitle = NSLocalizedString("Delete Line", comment: "Editor line command")
+        let foldCommands = structureFolding.isAvailable ? [
+            foldCommand(input: UIKeyCommand.inputLeftArrow, modifiers: [.command, .alternate],
+                        action: #selector(foldFromHardwareKeyboard), title: "Fold"),
+            foldCommand(input: UIKeyCommand.inputRightArrow, modifiers: [.command, .alternate],
+                        action: #selector(unfoldFromHardwareKeyboard), title: "Unfold"),
+            foldCommand(input: UIKeyCommand.inputLeftArrow, modifiers: [.command, .alternate, .shift],
+                        action: #selector(foldAllFromHardwareKeyboard), title: "Fold All"),
+            foldCommand(input: UIKeyCommand.inputRightArrow, modifiers: [.command, .alternate, .shift],
+                        action: #selector(unfoldAllFromHardwareKeyboard), title: "Unfold All")
+        ] : []
         let markdownCommands = markdownFormattingEnabled ? [
             markdownFormattingCommand(input: "b", action: #selector(requestMarkdownBold), title: "Bold"),
             markdownFormattingCommand(input: "i", action: #selector(requestMarkdownItalic), title: "Italic"),
@@ -911,12 +1098,26 @@ class EditorInputTextView: UITextView {
         commands.insert(
             contentsOf: [
                 selectAllCommand, copyCommand, cutCommand, pasteCommand, undoCommand, redoCommand,
-                moveLineUpCommand, moveLineDownCommand
-            ] + markdownCommands,
+                moveLineUpCommand, moveLineDownCommand, toggleCommentCommand, duplicateLineCommand, deleteLineCommand
+            ] + foldCommands + markdownCommands,
             at: 0
         )
         return commands
     }
+
+    private func foldCommand(input: String, modifiers: UIKeyModifierFlags, action: Selector, title: String) -> UIKeyCommand {
+        let command = UIKeyCommand(input: input, modifierFlags: modifiers, action: action)
+        command.discoverabilityTitle = NSLocalizedString(title, comment: "Editor fold command")
+        if #available(iOS 15.0, *) {
+            command.wantsPriorityOverSystemBehavior = true
+        }
+        return command
+    }
+
+    @objc private func foldFromHardwareKeyboard() { structureFolding.foldAtCaret() }
+    @objc private func unfoldFromHardwareKeyboard() { structureFolding.unfoldAtCaret() }
+    @objc private func foldAllFromHardwareKeyboard() { structureFolding.foldAll() }
+    @objc private func unfoldAllFromHardwareKeyboard() { structureFolding.unfoldAll() }
 
     private func markdownFormattingCommand(input: String, action: Selector, title: String) -> UIKeyCommand {
         let command = UIKeyCommand(input: input, modifierFlags: .command, action: action)
@@ -946,6 +1147,26 @@ class EditorInputTextView: UITextView {
 
     @objc private func moveLineDownFromHardwareKeyboard() {
         requestLineMove(.down)
+    }
+
+    @objc private func toggleCommentFromHardwareKeyboard() {
+        requestLineTransform(.toggleComment)
+    }
+
+    @objc private func duplicateLineFromHardwareKeyboard() {
+        requestLineTransform(.duplicate)
+    }
+
+    @objc private func deleteLineFromHardwareKeyboard() {
+        requestLineTransform(.delete)
+    }
+
+    private func requestLineTransform(_ transform: EditorLineTransform) {
+        NotificationCenter.default.post(
+            name: .transformSelectedLinesRequested,
+            object: transform.rawValue,
+            userInfo: [EditorCommandUserInfo.sourceTextView: self]
+        )
     }
 
     private func requestLineMove(_ direction: EditorLineMoveDirection) {
@@ -1015,6 +1236,7 @@ class EditorInputTextView: UITextView {
     }
 
     override func scrollRangeToVisible(_ range: NSRange) {
+        structureFolding.reveal(range)
         super.scrollRangeToVisible(range)
         guard let position = position(from: beginningOfDocument, offset: range.location) else { return }
         let caret = caretRect(for: position)
@@ -1674,12 +1896,13 @@ final class CurrentLineHighlightOverlayView: UIView {
     override func draw(_ rect: CGRect) {
         super.draw(rect)
         drawCurrentLineHighlight()
+        textView?.structureFolding.drawMarkers(color: textView?.textColor ?? .label)
     }
 
     private func drawCurrentLineHighlight() {
-        guard isCurrentLineHighlightEnabled,
-              let textView,
-              textView.isFirstResponder,
+        guard let textView,
+              (isCurrentLineHighlightEnabled && textView.isFirstResponder)
+                || textView.isAtNavigationHighlight,
               textView.textStorage.length <= 250_000 else { return }
 
         let inset = textView.textContainerInset
@@ -1694,8 +1917,11 @@ final class CurrentLineHighlightOverlayView: UIView {
             return
         }
 
-        textView.layoutManager.ensureLayout(for: textView.textContainer)
         let clampedLocation = min(max(0, textView.selectedRange.location), textLength)
+        // Only the text up to the caret's line decides where that line sits.
+        textView.layoutManager.ensureLayout(
+            forCharacterRange: NSRange(location: 0, length: min(textLength, clampedLocation + 1))
+        )
         let nsText = textView.textStorage.string as NSString
         if clampedLocation == textLength && nsText.length > 0 && nsText.character(at: nsText.length - 1) == 10 {
             let extraLineRect = textView.layoutManager.extraLineFragmentRect
@@ -1764,15 +1990,31 @@ final class LineNumberGutterView: UIView {
             return
         }
         let stickyTopY = textContainerTop + 1
-        let visibleStartChar = layoutManager.characterIndexForGlyph(at: glyphRange.location)
+        let visibleStartChar = (textView as? EditorInputTextView)?.structureFolding
+            .visibleCharacterIndex(for: layoutManager.characterIndexForGlyph(at: glyphRange.location))
+            ?? layoutManager.characterIndexForGlyph(at: glyphRange.location)
         let stickyLineIndex = lineNumberForCharacterIndex(visibleStartChar)
         let stickyLineStart = lineStarts[stickyLineIndex]
         let shouldShowStickyLineNumber = stickyLineStart < visibleStartChar
         var drawnLineIndices = Set<Int>()
 
+        let folding = (textView as? EditorInputTextView)?.structureFolding
         layoutManager.enumerateLineFragments(forGlyphRange: glyphRange) { _, usedRect, _, glyphRange, _ in
-            let charIndex = layoutManager.characterIndexForGlyph(at: glyphRange.location)
+            // A fragment after a folded header starts with hidden text; its
+            // number is the closing line's. Fully folded fragments have no height.
+            if folding?.model.isEmpty == false, usedRect.height <= 0 { return }
+            let rawCharIndex = layoutManager.characterIndexForGlyph(at: glyphRange.location)
+            let charIndex = folding?.visibleCharacterIndex(for: rawCharIndex) ?? rawCharIndex
             let lineIndex = self.lineNumberForCharacterIndex(charIndex)
+            if let folding, folding.isAvailable {
+                self.drawFoldControl(
+                    folding.controlState(
+                        lineStart: self.lineStarts[lineIndex],
+                        nextLineStart: lineIndex + 1 < self.lineStarts.count ? self.lineStarts[lineIndex + 1] : nil
+                    ),
+                    lineMidY: usedRect.midY + textContainerTop - contentOffsetY
+                )
+            }
             if shouldShowStickyLineNumber && lineIndex == stickyLineIndex {
                 return
             }
@@ -1799,6 +2041,23 @@ final class LineNumberGutterView: UIView {
                 in: CGRect(x: 0, y: y, width: bounds.width - rightPadding, height: font.lineHeight),
                 withAttributes: attrs)
         }
+    }
+
+    static let foldControlWidth: CGFloat = 12
+
+    private func drawFoldControl(_ state: StructureFoldController.ControlState, lineMidY: CGFloat) {
+        let symbol: String
+        switch state {
+        case .none: return
+        case .foldable: symbol = "chevron.down"
+        case .folded: symbol = "chevron.right"
+        }
+        let configuration = UIImage.SymbolConfiguration(pointSize: max(7, font.pointSize * 0.62), weight: .semibold)
+        guard let image = UIImage(systemName: symbol, withConfiguration: configuration)?
+            .withTintColor(textColor.withAlphaComponent(state == .folded ? 0.95 : 0.45), renderingMode: .alwaysOriginal)
+        else { return }
+        let size = image.size
+        image.draw(at: CGPoint(x: (Self.foldControlWidth - size.width) / 2 + 1, y: lineMidY - size.height / 2))
     }
 
     private func lineNumberForCharacterIndex(_ index: Int) -> Int {
@@ -1887,7 +2146,9 @@ final class LineNumberedTextViewContainer: UIView, UIScrollViewDelegate {
 
         lineNumberView.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.65)
         lineNumberView.textColor = UIColor.label.withAlphaComponent(0.70)
-        lineNumberView.isUserInteractionEnabled = false
+        // Taps in the gutter fold JSON and XML structure.
+        lineNumberView.isUserInteractionEnabled = true
+        lineNumberView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleGutterTap(_:))))
 
         textView.contentInsetAdjustmentBehavior = .never
         syncEditorInsets()
@@ -1947,8 +2208,9 @@ final class LineNumberedTextViewContainer: UIView, UIScrollViewDelegate {
 
 #if os(iOS)
     func setKeyboardAccessoryRequested(_ requested: Bool, rebuild: Bool) {
+        let requestChanged = keyboardAccessoryRequested != requested
         keyboardAccessoryRequested = requested
-        if rebuild {
+        if rebuild || requestChanged {
             keyboardAccessoryOverlay?.removeFromSuperview()
             keyboardAccessoryOverlay = nil
         }
@@ -1970,16 +2232,23 @@ final class LineNumberedTextViewContainer: UIView, UIScrollViewDelegate {
     }
 
     func refreshKeyboardAccessoryOverlay() {
-        let shouldShow = keyboardAccessoryRequested && softwareKeyboardVisible && textView.isFirstResponder
+        // The phone keyboard has no dismiss key, so the overlay stays up while
+        // the editor has the keyboard. With the snippet bar turned off it holds
+        // only Hide Keyboard. iPad keeps its native input accessory instead.
+        let shouldShow = UIDevice.current.userInterfaceIdiom == .phone &&
+            softwareKeyboardVisible && textView.isFirstResponder
         guard shouldShow else {
             keyboardAccessoryOverlay?.isHidden = true
             return
         }
         if keyboardAccessoryOverlay == nil {
-            let overlay = textView.makeKeyboardAccessoryView(isEditorOverlay: true)
+            let dismissOnly = !keyboardAccessoryRequested
+            let overlay = textView.makeKeyboardAccessoryView(isEditorOverlay: true, dismissOnly: dismissOnly)
             addSubview(overlay)
             NSLayoutConstraint.activate([
-                overlay.leadingAnchor.constraint(equalTo: leadingAnchor),
+                dismissOnly
+                    ? overlay.widthAnchor.constraint(equalToConstant: EditorInputTextView.dismissOnlyKeyboardToolbarWidth)
+                    : overlay.leadingAnchor.constraint(equalTo: leadingAnchor),
                 overlay.trailingAnchor.constraint(equalTo: trailingAnchor),
                 overlay.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor)
             ])
@@ -2066,7 +2335,7 @@ final class LineNumberedTextViewContainer: UIView, UIScrollViewDelegate {
         let lineCount = max(1, lineStarts.count)
         let digits = max(2, String(lineCount).count)
         let glyphWidth = NSString(string: "8").size(withAttributes: [.font: numberFont]).width
-        let targetWidth = ceil((glyphWidth * CGFloat(digits)) + 14)
+        let targetWidth = ceil((glyphWidth * CGFloat(digits)) + 14 + foldControlAllowance)
         if abs(cachedLineNumberWidth - targetWidth) > 0.5 {
             cachedLineNumberWidth = targetWidth
             lineNumberWidthConstraint?.constant = targetWidth
@@ -2077,6 +2346,28 @@ final class LineNumberedTextViewContainer: UIView, UIScrollViewDelegate {
         if needsDisplayRefresh {
             lineNumberView.setNeedsDisplay()
         }
+    }
+
+    private var foldControlAllowance: CGFloat {
+        textView.structureFolding.isAvailable ? LineNumberGutterView.foldControlWidth : 0
+    }
+
+    /// Recomputes the gutter width when fold controls appear or disappear.
+    func refreshLineNumberWidth() {
+        guard !lineNumberView.isHidden, cachedFontPointSize > 0 else { return }
+        let digits = max(2, String(max(1, cachedLineStarts.count)).count)
+        let glyphWidth = NSString(string: "8").size(withAttributes: [.font: lineNumberView.font]).width
+        let targetWidth = ceil((glyphWidth * CGFloat(digits)) + 14 + foldControlAllowance)
+        guard abs(cachedLineNumberWidth - targetWidth) > 0.5 else { return }
+        cachedLineNumberWidth = targetWidth
+        lineNumberWidthConstraint?.constant = targetWidth
+        setNeedsLayout()
+        lineNumberView.setNeedsDisplay()
+    }
+
+    @objc private func handleGutterTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        textView.structureFolding.handleGutterTap(at: recognizer.location(in: lineNumberView), in: lineNumberView)
     }
 
     func updateLineNumbersAfterInteractiveEdit(for text: String, fontSize: CGFloat) {
@@ -2108,7 +2399,7 @@ final class LineNumberedTextViewContainer: UIView, UIScrollViewDelegate {
         }
         let digits = max(2, String(max(1, cachedLineStarts.count)).count)
         let glyphWidth = NSString(string: "8").size(withAttributes: [.font: numberFont]).width
-        let targetWidth = ceil((glyphWidth * CGFloat(digits)) + 14)
+        let targetWidth = ceil((glyphWidth * CGFloat(digits)) + 14 + foldControlAllowance)
         if abs(cachedLineNumberWidth - targetWidth) > 0.5 {
             cachedLineNumberWidth = targetWidth
             lineNumberWidthConstraint?.constant = targetWidth
@@ -2403,10 +2694,7 @@ struct CustomTextEditor: UIViewRepresentable {
     }
 
     private func shouldWrapText(for source: String) -> Bool {
-        isLineWrapEnabled || shouldUseMobileSafetyWrap(
-            text: source as NSString,
-            requestedWrap: isLineWrapEnabled
-        )
+        isLineWrapEnabled || MobileDocumentScanCache.shouldUseMobileSafetyWrap(text: source)
     }
 
     func makeUIView(context: Context) -> LineNumberedTextViewContainer {
@@ -2429,6 +2717,7 @@ struct CustomTextEditor: UIViewRepresentable {
         // JSON), starving the run loop and making the editor appear frozen.
         textView.layoutManager.allowsNonContiguousLayout = true
         textView.markdownFormattingEnabled = language.lowercased() == "markdown"
+        textView.structureFolding.setSyntax(isLargeFileMode ? nil : StructureFoldSyntax.forLanguage(language))
         let initialFont = resolvedUIFont()
         textView.font = initialFont
         let paragraphStyle = NSMutableParagraphStyle()
@@ -2570,40 +2859,40 @@ struct CustomTextEditor: UIViewRepresentable {
             !didFinishTabLoad &&
             !didReceiveExternalEdit &&
             !context.coordinator.hasPendingBindingSync
-        if textView.text != text && context.coordinator.largeTextInstallTarget != text {
-            if !shouldSkipLargeFileResync {
-                let shouldPreferEditorBuffer =
-                    textView.isFirstResponder &&
-                    !isTabLoadingContent &&
-                    !didSwitchDocumentResource &&
-                    !didFinishTabLoad &&
-                    !didReceiveExternalEdit
-                if shouldPreferEditorBuffer {
-                    context.coordinator.syncBindingTextImmediately(textView.text)
-                } else {
-                    context.coordinator.cancelPendingBindingSync()
-                    let priorSelection = textView.selectedRange
-                    let priorOffset = textView.editorContentOffset
-                    let didInstallLargeText = context.coordinator.installLargeTextIfNeeded(
-                        on: textView,
-                        target: text,
-                        preserveSelection: !didSwitchDocumentResource,
-                        preserveViewport: preserveViewportDuringContentInstall,
-                        restoredCaretLocation: shouldRestoreCaret ? storedCaretLocation : nil
-                    )
-                    if !didInstallLargeText {
-                        textView.text = text
-                        textView.invalidateTextMetrics()
-                        let length = (textView.text as NSString).length
-                        if didSwitchDocumentResource {
-                            textView.selectedRange = NSRange(location: 0, length: 0)
-                            textView.setEditorContentOffset(.zero, animated: false)
-                        } else {
-                            let clampedLocation = min(priorSelection.location, length)
-                            let clampedLength = min(priorSelection.length, max(0, length - clampedLocation))
-                            textView.selectedRange = NSRange(location: clampedLocation, length: clampedLength)
-                            textView.setEditorContentOffset(priorOffset, animated: false)
-                        }
+        if !shouldSkipLargeFileResync,
+           textView.nativeTextSnapshot != text,
+           context.coordinator.largeTextInstallTarget != text {
+            let shouldPreferEditorBuffer =
+                textView.isFirstResponder &&
+                !isTabLoadingContent &&
+                !didSwitchDocumentResource &&
+                !didFinishTabLoad &&
+                !didReceiveExternalEdit
+            if shouldPreferEditorBuffer {
+                context.coordinator.syncBindingTextImmediately(textView.nativeTextSnapshot)
+            } else {
+                context.coordinator.cancelPendingBindingSync()
+                let priorSelection = textView.selectedRange
+                let priorOffset = textView.editorContentOffset
+                let didInstallLargeText = context.coordinator.installLargeTextIfNeeded(
+                    on: textView,
+                    target: text,
+                    preserveSelection: !didSwitchDocumentResource,
+                    preserveViewport: preserveViewportDuringContentInstall,
+                    restoredCaretLocation: shouldRestoreCaret ? storedCaretLocation : nil
+                )
+                if !didInstallLargeText {
+                    textView.text = text
+                    textView.invalidateTextMetrics()
+                    let length = (textView.text as NSString).length
+                    if didSwitchDocumentResource {
+                        textView.selectedRange = NSRange(location: 0, length: 0)
+                        textView.setEditorContentOffset(.zero, animated: false)
+                    } else {
+                        let clampedLocation = min(priorSelection.location, length)
+                        let clampedLength = min(priorSelection.length, max(0, length - clampedLocation))
+                        textView.selectedRange = NSRange(location: clampedLocation, length: clampedLength)
+                        textView.setEditorContentOffset(priorOffset, animated: false)
                     }
                 }
             }
@@ -2662,6 +2951,7 @@ struct CustomTextEditor: UIViewRepresentable {
         let baseColor = UIColor(theme.text)
         textView.tintColor = UIColor(theme.cursor)
         textView.markdownFormattingEnabled = language.lowercased() == "markdown"
+        textView.structureFolding.setSyntax(isLargeFileMode ? nil : StructureFoldSyntax.forLanguage(language))
         textView.isOpaque = false
         textView.backgroundColor = .clear
         textView.highlightsCurrentLine = highlightCurrentLine && !isLargeFileMode
@@ -2720,7 +3010,7 @@ struct CustomTextEditor: UIViewRepresentable {
             context.coordinator.restoreCaret(storedCaretLocation, in: textView)
         }
         if didTransitionDocumentState {
-            context.coordinator.scheduleHighlightIfNeeded(currentText: textView.text ?? text, immediate: true)
+            context.coordinator.scheduleHighlightIfNeeded(currentText: textView.nativeTextSnapshot, immediate: true)
         } else if !isInteractivePhoneEditing {
             context.coordinator.scheduleHighlightIfNeeded(currentText: text)
         }
@@ -2757,6 +3047,7 @@ struct CustomTextEditor: UIViewRepresentable {
             pendingHighlightCancellation = nil
         }
         private var pendingTextMutation: (range: NSRange, replacement: String)?
+        private var pendingTextMutationBaseRevision: Int?
         private var pendingEditedRange: NSRange?
         fileprivate var isInstallingLargeText = false
         fileprivate var largeTextInstallTarget: String?
@@ -2819,6 +3110,7 @@ struct CustomTextEditor: UIViewRepresentable {
             NotificationCenter.default.addObserver(self, selector: #selector(replaceRange(_:)), name: .replaceEditorRangeRequested, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(replaceRanges(_:)), name: .replaceEditorRangesRequested, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(moveSelectedLines(_:)), name: .moveSelectedLinesRequested, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(transformSelectedLines(_:)), name: .transformSelectedLinesRequested, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(scrollViewportToFraction(_:)), name: .scrollEditorViewportToFraction, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(requestEditorViewport(_:)), name: .requestEditorViewport, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(updateKeyboardAccessoryVisibility(_:)), name: .keyboardAccessoryBarVisibilityChanged, object: nil)
@@ -2925,7 +3217,7 @@ struct CustomTextEditor: UIViewRepresentable {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.pendingBindingSync = nil
-                if self.textView?.text == text {
+                if self.textView?.nativeTextSnapshot == text {
                     self.parent.text = text
                 }
             }
@@ -3126,6 +3418,7 @@ struct CustomTextEditor: UIViewRepresentable {
                 return
             }
             pendingTextMutation = (range: range, replacement: replacement)
+            pendingTextMutationBaseRevision = textView?.textContentRevision
         }
 
         private func applyPendingTextMutationIfPossible() -> Bool {
@@ -3194,6 +3487,39 @@ struct CustomTextEditor: UIViewRepresentable {
             textView.scrollRangeToVisible(result.selectedRange)
         }
 
+        @objc private func transformSelectedLines(_ notification: Notification) {
+            if let sourceTextView = notification.userInfo?[EditorCommandUserInfo.sourceTextView] as? UITextView,
+               sourceTextView !== textView {
+                return
+            }
+            if let targetDocumentID = notification.userInfo?[EditorCommandUserInfo.documentID] as? String,
+               parent.documentID?.uuidString != targetDocumentID {
+                return
+            }
+            let language = notification.userInfo?[EditorCommandUserInfo.language] as? String ?? parent.language
+            guard let rawTransform = notification.object as? String,
+                  let transform = EditorLineTransform(rawValue: rawTransform),
+                  let textView,
+                  textView.isEditable,
+                  let result = editorLineTransform(
+                      in: textView.text ?? "",
+                      selectedRange: textView.selectedRange,
+                      transform: transform,
+                      language: language
+                  ) else {
+                return
+            }
+
+            setPendingTextMutation(range: result.replacementRange, replacement: result.replacement)
+            performProgrammaticReplacement(
+                in: textView,
+                range: result.replacementRange,
+                replacement: result.replacement,
+                selectedRange: result.selectedRange
+            )
+            textView.scrollRangeToVisible(result.selectedRange)
+        }
+
         @objc private func moveToRange(_ notification: Notification) {
             if let targetDocumentID = notification.userInfo?[EditorCommandUserInfo.documentID] as? String,
                parent.documentID?.uuidString != targetDocumentID {
@@ -3209,10 +3535,15 @@ struct CustomTextEditor: UIViewRepresentable {
                 explicitValue: notification.userInfo?[EditorCommandUserInfo.focusEditor] as? Bool
             )
             let shouldCenterSelection = notification.userInfo?[EditorCommandUserInfo.centerSelection] as? Bool ?? false
+            let targetDocumentID = parent.documentID
             DispatchQueue.main.async {
+                // The editor may have switched documents before this runs.
+                guard self.textView === textView, self.parent.documentID == targetDocumentID,
+                      NSMaxRange(range) <= textView.textStorage.length else { return }
                 if shouldFocusEditor {
                     _ = textView.becomeFirstResponder()
                 }
+                textView.structureFolding.reveal(range)
                 textView.selectedRange = range
                 if shouldCenterSelection {
                     self.centerEditorLine(at: range, in: textView)
@@ -3402,7 +3733,7 @@ struct CustomTextEditor: UIViewRepresentable {
                 for: NSRange(location: selectedLocation, length: 0)
             )
             updateCaretStatus()
-            scheduleHighlightIfNeeded(currentText: textView.text)
+            scheduleHighlightIfNeeded(currentText: nativeText(of: textView))
             textView.invisibleCharactersOverlayView?.requestRedraw(immediate: true)
             textView.revealCaretWithContext()
         }
@@ -3437,10 +3768,19 @@ struct CustomTextEditor: UIViewRepresentable {
             } else if textView.isFirstResponder {
                 _ = textView.resignFirstResponder()
             }
+            textView.structureFolding.reveal(target)
             textView.selectedRange = target
+            (textView as? EditorInputTextView)?.navigationHighlightLocation = shouldFocusEditor ? nil : target.location
             centerEditorLine(at: target, in: textView)
             updateCaretStatus()
-            scheduleHighlightIfNeeded(currentText: textView.text ?? "", immediate: true)
+            scheduleHighlightIfNeeded(currentText: nativeText(of: textView), immediate: true)
+            // Selection and styling updates can move the viewport on the next
+            // run loop. Center again there unless the caret moved meanwhile.
+            DispatchQueue.main.async { [weak self, weak textView] in
+                guard let self, let textView, self.textView === textView,
+                      textView.selectedRange == target else { return }
+                self.centerEditorLine(at: target, in: textView)
+            }
         }
 
         private func centerEditorLine(at range: NSRange, in textView: UITextView) {
@@ -3451,6 +3791,12 @@ struct CustomTextEditor: UIViewRepresentable {
                 location: min(max(0, range.location), textLength),
                 length: range.location < textLength ? 1 : 0
             )
+            // Non-contiguous layout only estimates the position of text that
+            // has not been laid out yet, which put distant lines off screen.
+            // Large files keep the estimate so a jump cannot stall typing.
+            if !parent.isLargeFileMode {
+                layoutManager.ensureLayout(forCharacterRange: NSRange(location: 0, length: NSMaxRange(lineProbe)))
+            }
             let glyphRange = layoutManager.glyphRange(forCharacterRange: lineProbe, actualCharacterRange: nil)
             let lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textView.textContainer)
             let targetY = lineRect.midY + textView.textContainerInset.top - textView.bounds.height / 2
@@ -3557,7 +3903,7 @@ struct CustomTextEditor: UIViewRepresentable {
                 return
             }
             guard let textView, !isInstallingLargeText else { return }
-            let text = currentText ?? textView.text ?? ""
+            let text = currentText ?? textView.nativeTextSnapshot
             let lang = parent.language
             let scheme = parent.colorScheme
             let lineHeight = parent.lineHeightMultiple
@@ -3572,8 +3918,12 @@ struct CustomTextEditor: UIViewRepresentable {
             let nsText = text as NSString
             // Styling any range in one enormous paragraph makes TextKit 1
             // invalidate and synchronously lay out the whole paragraph.
-            if shouldUseMobileSafetyWrap(text: nsText, requestedWrap: false) ||
-                shouldSuppressGeneratedFileSyntaxHighlighting(text: nsText, language: lang) {
+            if MobileDocumentScanCache.shouldUseMobileSafetyWrap(text: text) ||
+                shouldSuppressGeneratedFileSyntaxHighlighting(
+                    language: lang,
+                    textLength: textLength,
+                    isLikelyGenerated: { MobileDocumentScanCache.isLikelyGeneratedOrMinified(text: nsText) }
+                ) {
                 lastHighlightedText = text
                 lastLanguage = lang
                 lastColorScheme = scheme
@@ -3825,6 +4175,7 @@ struct CustomTextEditor: UIViewRepresentable {
             var fallbackColoredRanges: [(priority: Int, range: NSRange, color: UIColor)] = []
             var emphasizedRanges: [(NSRange, SyntaxFontEmphasis)] = []
             var underlinedRanges: [NSRange] = []
+            var literalOccupiedRanges: [NSRange] = []
             let markdownFonts = isMarkdownSyntaxLanguage(language) ? markdownSourceFontRanges(text) : []
 
             if let fastRanges = fastSyntaxColorRanges(
@@ -3854,6 +4205,21 @@ struct CustomTextEditor: UIViewRepresentable {
                         }
                     }
                 }
+                // Strings and comments the scanner finds (multi-line ones, and
+                // for some languages every one) are colored as such only, so
+                // drop keywords and other tokens matched inside them.
+                if let literalScanner = SyntaxLiteralScanner.forLanguage(language) {
+                    var state: SyntaxLiteralScanner.State = nil
+                    _ = literalScanner.literals(in: nsText, range: NSRange(location: 0, length: applyRange.location), state: &state)
+                    let literals = literalScanner.literals(in: nsText, range: applyRange, state: &state)
+                    if !literals.isEmpty {
+                        literalOccupiedRanges = mergedSyntaxRanges(literals.map(\.range))
+                        coloredRanges.removeAll { !syntaxRangeIsUnoccupied($0.0, occupiedRanges: literalOccupiedRanges) }
+                        let stringColor = UIColor(colors.string)
+                        let commentColor = UIColor(colors.comment)
+                        coloredRanges.append(contentsOf: literals.map { ($0.range, $0.isComment ? commentColor : stringColor) })
+                    }
+                }
                 var occupiedRanges = mergedSyntaxRanges(coloredRanges.map(\.0))
                 let acceptedTypes = fallbackColoredRanges.lazy
                     .filter { $0.priority == 0 }
@@ -3879,6 +4245,9 @@ struct CustomTextEditor: UIViewRepresentable {
                         guard isValidHighlightRange(match.range, utf16Length: fullRange.length) else { continue }
                         emphasizedRanges.append((match.range, .keyword))
                     }
+                }
+                if !literalOccupiedRanges.isEmpty {
+                    emphasizedRanges.removeAll { !syntaxRangeIsUnoccupied($0.0, occupiedRanges: literalOccupiedRanges) }
                 }
             }
 
@@ -3922,7 +4291,7 @@ struct CustomTextEditor: UIViewRepresentable {
                 guard !cancellation.isCancelled else { return }
                 guard let self = coordinator, let textView = self.textView else { return }
                 guard generation == self.highlightGeneration else { return }
-                guard textView.text == text else { return }
+                guard textView.nativeTextSnapshot == text else { return }
                 let selectedRange = textView.selectedRange
                 let viewportAnchor = self.currentViewportAnchor(
                     textLength: (text as NSString).length,
@@ -4032,7 +4401,11 @@ struct CustomTextEditor: UIViewRepresentable {
                 }
                 textView.textStorage.endEditing()
                 syntaxHighlightSignposter.emitEvent("applied_ios")
-                textView.selectedRange = selectedRange
+                // Attribute-only styling keeps the selection; skip a no-op
+                // reassignment so an in-progress touch selection is left alone.
+                if textView.selectedRange != selectedRange {
+                    textView.selectedRange = selectedRange
+                }
                 if wasFirstResponder {
                     textView.setEditorContentOffset(priorOffset, animated: false)
                 }
@@ -4056,7 +4429,7 @@ struct CustomTextEditor: UIViewRepresentable {
                     // Keep the highlight state dirty so the complete document pass
                     // follows the quick visible-range first paint.
                     self.lastHighlightedText = ""
-                    self.scheduleHighlightIfNeeded(currentText: textView.text, deferred: true)
+                    self.scheduleHighlightIfNeeded(currentText: self.nativeText(of: textView), deferred: true)
                 }
             }
         }
@@ -4082,10 +4455,14 @@ struct CustomTextEditor: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             guard !isApplyingHighlight else { return }
+            (textView as? EditorInputTextView)?.navigationHighlightLocation = nil
+            // UITextView.text copies the whole text storage on every read.
+            // Read it once per keystroke and reuse that snapshot below.
+            let currentText = textView.text ?? ""
             let lineNumberMutation = pendingTextMutation
             let didApplyIncrementalMutation = applyPendingTextMutationIfPossible()
             if !didApplyIncrementalMutation {
-                syncBindingText(textView.text)
+                syncBindingText(nativeText(of: textView))
             }
             if let editorTextView = textView as? EditorInputTextView,
                editorTextView.rendersInvisibleCharacters || editorTextView.rendersIndentationGuides {
@@ -4106,33 +4483,50 @@ struct CustomTextEditor: UIViewRepresentable {
                     container?.updateLineNumbers(
                         afterReplacing: lineNumberMutation.range,
                         with: lineNumberMutation.replacement,
-                        resultingText: textView.text,
+                        resultingText: currentText,
                         fontSize: parent.fontSize
                     )
                 } else {
                     // Undo, IME, and programmatic replacements may not supply a delta.
-                    container?.updateLineNumbers(for: textView.text, fontSize: parent.fontSize)
+                    container?.updateLineNumbers(for: currentText, fontSize: parent.fontSize)
                 }
             }
-            let nsText = (textView.text ?? "") as NSString
+            let nsText = currentText as NSString
             let caretLocation = min(nsText.length, textView.selectedRange.location)
             pendingEditedRange = nsText.lineRange(for: NSRange(location: caretLocation, length: 0))
-            updateCaretStatus()
-            scheduleHighlightIfNeeded(currentText: textView.text)
+            updateCaretStatus(text: nsText)
+            // A delta updates the binding, so updateUIView schedules this edit's
+            // pass. Outside interactive phone editing that pass already replaced
+            // one scheduled here, so scheduling both only repeated the work.
+            if didApplyIncrementalMutation && UIDevice.current.userInterfaceIdiom != .phone {
+                if !isMarkdownSyntaxLanguage(parent.language) {
+                    pendingEditedRange = nil
+                }
+            } else {
+                scheduleHighlightIfNeeded(currentText: nativeText(of: textView))
+            }
             (textView as? EditorInputTextView)?.expandUnwrappedEditingLineIfNeeded()
             (textView as? EditorInputTextView)?.revealCaretWithContext()
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard !isApplyingHighlight else { return }
+            (textView as? EditorInputTextView)?.structureFolding.selectionDidChange()
             textView.setNeedsDisplay()
             let editorTextView = textView as? EditorInputTextView
+            if let editorTextView, !editorTextView.isAtNavigationHighlight {
+                editorTextView.navigationHighlightLocation = nil
+            }
             editorTextView?.currentLineHighlightOverlayView?.setNeedsDisplay()
             selectionUpdateGeneration &+= 1
             let generation = selectionUpdateGeneration
             guard textView.selectedRange.length > 0 else {
                 publishSelectionState(for: textView)
-                editorTextView?.revealCaretWithContext()
+                // Keyboard and command moves keep three lines of context; a
+                // caret the finger just placed is already where the user looks.
+                if editorTextView?.isSelectionDrivenByTouch == false {
+                    editorTextView?.revealCaretWithContext()
+                }
                 return
             }
 
@@ -4148,13 +4542,28 @@ struct CustomTextEditor: UIViewRepresentable {
             }
         }
 
+        private func nativeText(of textView: UITextView) -> String {
+            (textView as? EditorInputTextView)?.nativeTextSnapshot ?? textView.text ?? ""
+        }
+
+        /// UIKit reports a typed edit's caret move just before `textViewDidChange`,
+        /// which supersedes any highlight scheduled for that selection change.
+        private func isAwaitingTextDidChange(for textView: UITextView) -> Bool {
+            guard pendingTextMutation != nil,
+                  let baseRevision = pendingTextMutationBaseRevision,
+                  let editorTextView = textView as? EditorInputTextView else { return false }
+            return editorTextView.textContentRevision != baseRevision
+        }
+
         private func publishSelectionState(for textView: UITextView) {
-            let nsText = (textView.text ?? "") as NSString
+            let currentText = textView.text ?? ""
+            let nsText = currentText as NSString
             publishSelectionSnapshot(from: nsText, selectedRange: textView.selectedRange)
-            updateCaretStatus()
-            if !(UIDevice.current.userInterfaceIdiom == .phone && textView.isFirstResponder) {
+            updateCaretStatus(text: nsText)
+            if !(UIDevice.current.userInterfaceIdiom == .phone && textView.isFirstResponder),
+               !isAwaitingTextDidChange(for: textView) {
                 let immediateHighlight = nsText.length < 200_000
-                scheduleHighlightIfNeeded(currentText: textView.text, immediate: immediateHighlight)
+                scheduleHighlightIfNeeded(currentText: nativeText(of: textView), immediate: immediateHighlight)
             }
         }
 
@@ -4162,7 +4571,7 @@ struct CustomTextEditor: UIViewRepresentable {
             if UIDevice.current.userInterfaceIdiom == .phone {
                 cancelPendingHighlight()
                 highlightGeneration &+= 1
-                scheduleHighlightIfNeeded(currentText: textView.text, immediate: true)
+                scheduleHighlightIfNeeded(currentText: nativeText(of: textView), immediate: true)
             }
             // Selection callbacks can arrive before UIKit has promoted the
             // editor to first responder.  That ordering used to skip the
@@ -4186,7 +4595,7 @@ struct CustomTextEditor: UIViewRepresentable {
             NotificationCenter.default.post(name: .editorFocusDidChange, object: false)
             let textLength = (textView.text as NSString?)?.length ?? 0
             scheduleHighlightIfNeeded(
-                currentText: textView.text,
+                currentText: nativeText(of: textView),
                 immediate: textLength < EditorRuntimeLimits.cursorRehighlightMaxUTF16Length
             )
         }
@@ -4197,7 +4606,10 @@ struct CustomTextEditor: UIViewRepresentable {
             editMenuForTextIn range: NSRange,
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
-            guard !EditorEditMenuPolicy.shouldUseDefaultMenu(for: range) else { return nil }
+            let foldActions = (textView as? EditorInputTextView)?.structureFolding.menuActions() ?? []
+            guard !EditorEditMenuPolicy.shouldUseDefaultMenu(for: range) else {
+                return foldActions.isEmpty ? nil : UIMenu(children: suggestedActions + foldActions)
+            }
             let snapshotAction = UIAction(
                 title: "Create Code Snapshot",
                 image: UIImage(systemName: "camera.viewfinder")
@@ -4207,7 +4619,7 @@ struct CustomTextEditor: UIViewRepresentable {
                 self.publishSelectionSnapshot(from: nsText, selectedRange: textView.selectedRange)
                 NotificationCenter.default.post(name: .editorRequestCodeSnapshotFromSelection, object: nil)
             }
-            return UIMenu(children: suggestedActions + [snapshotAction])
+            return UIMenu(children: suggestedActions + [snapshotAction] + foldActions)
         }
 
         private func publishSelectionSnapshot(from text: NSString, selectedRange: NSRange) {
@@ -4235,11 +4647,11 @@ struct CustomTextEditor: UIViewRepresentable {
             )
         }
 
-        private func updateCaretStatus() {
+        private func updateCaretStatus(text: NSString? = nil) {
             // Placeholder/partial-buffer coordinates must not become persisted
             // bookmarks through ContentView's caret notification receiver.
             guard !parent.isTabLoadingContent, !isInstallingLargeText, let textView else { return }
-            let nsText = (textView.text ?? "") as NSString
+            let nsText = text ?? ((textView.text ?? "") as NSString)
             let location = min(max(0, textView.selectedRange.location), nsText.length)
             let useOffsetOnlyStatus =
                 parent.isLargeFileMode ||
@@ -4427,7 +4839,7 @@ struct CustomTextEditor: UIViewRepresentable {
             if textView.rendersInvisibleCharacters || textView.rendersIndentationGuides {
                 textView.invisibleCharactersOverlayView?.requestRedraw()
             }
-            if textView.highlightsCurrentLine {
+            if textView.highlightsCurrentLine || !textView.structureFolding.model.isEmpty {
                 textView.currentLineHighlightOverlayView?.setNeedsDisplay()
             }
             if !textView.matchingBracketHighlightRanges.isEmpty {
@@ -4439,7 +4851,7 @@ struct CustomTextEditor: UIViewRepresentable {
                 textLength: textLength
             ) {
                 guard !isPhoneActivelyEditing else { return }
-                scheduleHighlightIfNeeded(currentText: textView.text)
+                scheduleHighlightIfNeeded(currentText: nativeText(of: textView))
             }
         }
 
@@ -4588,6 +5000,467 @@ struct CustomTextEditor: UIViewRepresentable {
                 self.postMinimapViewportIfNeeded(textView: textView, scrollView: textView, force: true)
             }
         }
+    }
+}
+
+
+// MARK: - Structure Folding
+
+/// Folds JSON and XML structure in the UIKit editor (iPhone, iPad, Vision Pro).
+/// Folded lines stay in the text storage, so saving, copying, undo and search
+/// still see the whole document; TextKit only lays them out as nothing. Folds
+/// are tracked by UTF-16 offsets here: the model's line numbers are not kept
+/// current after edits and are not read.
+final class StructureFoldController: NSObject {
+    enum ControlState {
+        case none
+        case foldable
+        case folded
+    }
+
+    weak var textView: EditorInputTextView?
+    let model = StructureFoldModel()
+    private(set) var syntax: StructureFoldSyntax?
+    private var regionCache: (revision: Int, regions: [StructureFoldRegion])?
+    private var lastCaretLocation = 0
+    private lazy var markerTapRecognizer: UITapGestureRecognizer = {
+        let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleMarkerTap(_:)))
+        recognizer.delegate = self
+        return recognizer
+    }()
+
+    static let markerGap: CGFloat = 6
+    static let markerSize = CGSize(width: 28, height: 16)
+
+    var isAvailable: Bool { syntax != nil }
+
+    /// Does not touch `layoutManager`: reading it moves a TextKit 2 view
+    /// (the segmented long-line editor) to TextKit 1.
+    func attach(to textView: EditorInputTextView) {
+        self.textView = textView
+        textView.addGestureRecognizer(markerTapRecognizer)
+    }
+
+    func setSyntax(_ syntax: StructureFoldSyntax?) {
+        guard syntax != self.syntax else { return }
+        // Folds made under another syntax may not match structures in this one.
+        unfoldAll()
+        if syntax != nil, let textView, textView.layoutManager.delegate !== self {
+            textView.layoutManager.delegate = self
+        }
+        self.syntax = syntax
+        regionCache = nil
+        textView?.editorContainer?.refreshLineNumberWidth()
+        refreshViews()
+    }
+
+    // MARK: Regions
+
+    private func regions() -> [StructureFoldRegion] {
+        guard let syntax, let textView else { return [] }
+        let revision = textView.textContentRevision
+        if let regionCache, regionCache.revision == revision { return regionCache.regions }
+        let regions = StructureFoldScanner.allRegions(inText: textView.textStorage.string, syntax: syntax)
+        regionCache = (revision, regions)
+        return regions
+    }
+
+    /// The region whose header line ends where its hidden text starts.
+    private func region(hiddenStart: Int) -> StructureFoldRegion? {
+        let regions = regions()
+        var low = 0
+        var high = regions.count
+        while low < high {
+            let middle = (low + high) / 2
+            if regions[middle].hiddenStartUTF16 < hiddenStart { low = middle + 1 } else { high = middle }
+        }
+        return low < regions.count && regions[low].hiddenStartUTF16 == hiddenStart ? regions[low] : nil
+    }
+
+    private func nextLineStart(afterLineContaining location: Int) -> Int? {
+        guard let text = textView?.textStorage.string as NSString?, location <= text.length else { return nil }
+        let next = NSMaxRange(text.lineRange(for: NSRange(location: min(location, text.length), length: 0)))
+        return next < text.length ? next : nil
+    }
+
+    /// End of the header line's text, before its line break.
+    private func headerContentEnd(of fold: StructureFold) -> Int {
+        guard let text = textView?.textStorage.string as NSString?, fold.hiddenStartUTF16 > 0 else { return 0 }
+        var contentsEnd = 0
+        text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd,
+                          for: NSRange(location: min(fold.hiddenStartUTF16 - 1, text.length), length: 0))
+        return contentsEnd
+    }
+
+    // MARK: Gutter
+
+    func controlState(lineStart: Int, nextLineStart: Int?) -> ControlState {
+        guard let syntax, let nextLineStart, let textView else { return .none }
+        if let fold = model.visibleFold(hiding: nextLineStart), fold.hiddenStartUTF16 == nextLineStart {
+            return .folded
+        }
+        let text = textView.textStorage.string as NSString
+        guard lineStart < nextLineStart, nextLineStart <= text.length,
+              nextLineStart - lineStart <= StructureFoldScanner.maximumHeaderLineUTF16Length else { return .none }
+        let line = text.substring(with: NSRange(location: lineStart, length: nextLineStart - lineStart))
+        return StructureFoldScanner.lineOpensStructure(line, syntax: syntax) ? .foldable : .none
+    }
+
+    /// The document offset a line fragment starts at, skipping folded text.
+    func visibleCharacterIndex(for characterIndex: Int) -> Int {
+        model.visibleFold(hiding: characterIndex)?.hiddenEndUTF16 ?? characterIndex
+    }
+
+    // MARK: Commands
+
+    /// Folds or unfolds the structure that starts on the line at `lineStart`.
+    @discardableResult
+    func toggleFold(lineStart: Int) -> Bool {
+        guard isAvailable, let next = nextLineStart(afterLineContaining: lineStart) else { return false }
+        if let fold = model.visibleFold(hiding: next), fold.hiddenStartUTF16 == next {
+            return changeFolds { model.reveal(NSRange(location: next, length: 0)) }
+        }
+        guard let region = region(hiddenStart: next) else { return false }
+        return changeFolds {
+            model.add(region.fold)
+            return true
+        }
+    }
+
+    /// Folds the innermost open structure around the caret.
+    @discardableResult
+    func foldAtCaret() -> Bool {
+        guard let candidate = foldCandidateAtCaret() else { return false }
+        return changeFolds {
+            model.add(candidate.fold)
+            return true
+        }
+    }
+
+    /// The innermost open structure around the caret.
+    private func foldCandidateAtCaret() -> StructureFoldRegion? {
+        guard isAvailable, let textView else { return nil }
+        let caret = textView.selectedRange.location
+        let text = textView.textStorage.string as NSString
+        return regions().last { region in
+            let headerStart = text.lineRange(for: NSRange(location: region.hiddenStartUTF16 - 1, length: 0)).location
+            var closingEnd = region.hiddenEndUTF16
+            if closingEnd < text.length {
+                text.getLineStart(nil, end: nil, contentsEnd: &closingEnd,
+                                  for: NSRange(location: closingEnd, length: 0))
+            }
+            // The closing line belongs to the structure, as on the Mac.
+            guard headerStart <= caret, caret <= closingEnd else { return false }
+            return model.visibleFold(hiding: region.hiddenStartUTF16)?.hiddenStartUTF16 != region.hiddenStartUTF16
+        }
+    }
+
+    /// Unfolds the fold whose header holds the caret.
+    @discardableResult
+    func unfoldAtCaret() -> Bool {
+        guard let next = foldedHeaderNextLineAtCaret() else { return false }
+        return changeFolds { model.reveal(NSRange(location: next, length: 0)) }
+    }
+
+    /// Where the hidden text starts when the caret sits on a folded header.
+    private func foldedHeaderNextLineAtCaret() -> Int? {
+        guard isAvailable, let textView,
+              let next = nextLineStart(afterLineContaining: textView.selectedRange.location),
+              let fold = model.visibleFold(hiding: next), fold.hiddenStartUTF16 == next else { return nil }
+        return next
+    }
+
+    /// Folds every structure below the outermost one, as on the Mac.
+    @discardableResult
+    func foldAll() -> Bool {
+        let regions = regions()
+        guard !regions.isEmpty else { return false }
+        let nested = regions.filter { $0.depth > 0 }
+        let folds = (nested.isEmpty ? regions : nested).map(\.fold)
+        return changeFolds {
+            model.setFolds(folds)
+            return true
+        }
+    }
+
+    @discardableResult
+    func unfoldAll() -> Bool {
+        changeFolds {
+            guard !model.isEmpty else { return false }
+            model.removeAll()
+            return true
+        }
+    }
+
+    func menuActions() -> [UIMenuElement] {
+        guard isAvailable else { return [] }
+        var actions: [UIMenuElement] = [
+            UIAction(title: NSLocalizedString("Fold", comment: "Editor fold command"),
+                     image: UIImage(systemName: "chevron.down")) { [weak self] _ in self?.foldAtCaret() },
+            UIAction(title: NSLocalizedString("Fold All", comment: "Editor fold all command"),
+                     image: UIImage(systemName: "rectangle.compress.vertical")) { [weak self] _ in self?.foldAll() }
+        ]
+        if !model.isEmpty {
+            actions.append(UIAction(title: NSLocalizedString("Unfold All", comment: "Editor unfold all command"),
+                                    image: UIImage(systemName: "rectangle.expand.vertical")) { [weak self] _ in
+                self?.unfoldAll()
+            })
+        }
+        return actions
+    }
+
+    /// Fold commands for VoiceOver, offered only where they can act. The
+    /// region scan is cached per text revision, so repeated queries are cheap.
+    func accessibilityActions() -> [UIAccessibilityCustomAction] {
+        guard isAvailable else { return [] }
+        @MainActor func action(_ title: String, _ comment: String, _ perform: @escaping (StructureFoldController) -> Bool)
+            -> UIAccessibilityCustomAction {
+            UIAccessibilityCustomAction(name: NSLocalizedString(title, comment: comment)) { [weak self] _ in
+                guard let self, perform(self) else { return false }
+                UIAccessibility.post(notification: .layoutChanged, argument: self.textView)
+                return true
+            }
+        }
+        var actions: [UIAccessibilityCustomAction] = []
+        if foldedHeaderNextLineAtCaret() != nil {
+            actions.append(action("Unfold", "Editor unfold command") { $0.unfoldAtCaret() })
+        } else if foldCandidateAtCaret() != nil {
+            actions.append(action("Fold", "Editor fold command") { $0.foldAtCaret() })
+        }
+        if !regions().isEmpty {
+            actions.append(action("Fold All", "Editor fold all command") { $0.foldAll() })
+        }
+        if !model.isEmpty {
+            actions.append(action("Unfold All", "Editor unfold all command") { $0.unfoldAll() })
+        }
+        return actions
+    }
+
+    // MARK: Selection and edits
+
+    /// A caret that lands in folded text moves to the nearest visible edge in
+    /// the direction it travelled, so arrow keys and taps step over a fold.
+    func selectionDidChange() {
+        guard let textView else { return }
+        let selection = textView.selectedRange
+        defer { lastCaretLocation = textView.selectedRange.location }
+        guard selection.length == 0, let fold = model.visibleFold(hiding: selection.location) else { return }
+        let target = lastCaretLocation >= fold.hiddenEndUTF16 && selection.location < lastCaretLocation
+            ? headerContentEnd(of: fold)
+            : fold.hiddenEndUTF16
+        textView.selectedRange = NSRange(location: min(target, textView.textStorage.length), length: 0)
+    }
+
+    /// Jumps (Find, Go to Line, bookmarks) open the folds they land in.
+    func reveal(_ range: NSRange) {
+        guard !model.isEmpty else { return }
+        // Opens every fold that hides any part of the range, nested ones too.
+        changeFolds { model.reveal(range) }
+    }
+
+    func textStorageDidEditCharacters(editedRange: NSRange, changeInLength: Int) {
+        guard !model.isEmpty, let textView else { return }
+        let before = model.visibleFolds
+        let count = model.folds.count
+        let replacedLength = max(0, editedRange.length - changeInLength)
+        model.applyEdit(range: NSRange(location: editedRange.location, length: replacedLength),
+                        replacementUTF16Length: editedRange.length, lineDelta: 0)
+        guard model.folds.count != count, let lower = before.map(\.hiddenStartUTF16).min(),
+              let upper = before.map(\.hiddenEndUTF16).max() else { return }
+        // A fold the edit cut is gone; its text outside the edited range still
+        // carries hidden glyphs until TextKit regenerates them. The storage is
+        // mid-edit here, so regenerate on the next turn.
+        let start = min(lower, editedRange.location)
+        let end = max(upper + max(0, changeInLength), NSMaxRange(editedRange))
+        DispatchQueue.main.async { [weak self, weak textView] in
+            guard let self, let textView, self.textView === textView else { return }
+            self.invalidateLayout(lower: start, upper: end)
+            self.refreshViews()
+        }
+    }
+
+    // MARK: Layout
+
+    @discardableResult
+    private func changeFolds(_ change: () -> Bool) -> Bool {
+        let before = model.visibleFolds
+        guard change() else { return false }
+        let all = before + model.visibleFolds
+        if let lower = all.map(\.hiddenStartUTF16).min(), let upper = all.map(\.hiddenEndUTF16).max() {
+            invalidateLayout(lower: lower, upper: upper)
+        }
+        moveSelectionOutOfFoldedText()
+        refreshViews()
+        return true
+    }
+
+    private func invalidateLayout(lower: Int, upper: Int) {
+        guard let textView else { return }
+        let length = textView.textStorage.length
+        let start = max(0, min(lower, length))
+        let range = NSRange(location: start, length: max(start, min(upper, length)) - start)
+        let layoutManager = textView.layoutManager
+        layoutManager.invalidateGlyphs(forCharacterRange: range, changeInLength: 0, actualCharacterRange: nil)
+        layoutManager.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
+        layoutManager.invalidateDisplay(forCharacterRange: range)
+    }
+
+    private func moveSelectionOutOfFoldedText() {
+        guard let textView else { return }
+        let selection = textView.selectedRange
+        let location = model.visibleFold(hiding: selection.location).map(headerContentEnd(of:))
+        let end = NSMaxRange(selection)
+        let endFold = selection.length > 0 ? model.visibleFold(hiding: end - 1) : nil
+        guard location != nil || endFold != nil else { return }
+        let start = location ?? selection.location
+        let newEnd = endFold.map(headerContentEnd(of:)) ?? (selection.length > 0 ? end : start)
+        textView.selectedRange = NSRange(location: start, length: max(0, newEnd - start))
+        lastCaretLocation = start
+    }
+
+    private func refreshViews() {
+        guard let textView else { return }
+        textView.setNeedsLayout()
+        textView.setNeedsDisplay()
+        textView.editorContainer?.lineNumberView.setNeedsDisplay()
+        textView.editorContainer?.currentLineHighlightOverlayView.setNeedsDisplay()
+        textView.invisibleCharactersOverlayView?.requestRedraw(immediate: true)
+    }
+
+    // MARK: Folded markers
+
+    /// The ⋯ marker after each visible folded header, in text-container coordinates.
+    func markerRects(in containerRect: CGRect) -> [(fold: StructureFold, rect: CGRect)] {
+        guard !model.isEmpty, let textView else { return [] }
+        let layoutManager = textView.layoutManager
+        let glyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textView.textContainer)
+        guard glyphRange.length > 0 else { return [] }
+        let characters = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        let folds = model.visibleFolds(startingIn: characters.location..<(NSMaxRange(characters) + 1))
+        return folds.compactMap { fold in
+            let header = fold.hiddenStartUTF16 - 1
+            guard header >= 0, header < textView.textStorage.length else { return nil }
+            let glyph = layoutManager.glyphIndexForCharacter(at: header)
+            guard glyph < layoutManager.numberOfGlyphs else { return nil }
+            let used = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+            let height = min(Self.markerSize.height, max(10, used.height - 2))
+            return (fold, CGRect(x: used.maxX + Self.markerGap,
+                                 y: used.minY + (used.height - height) / 2,
+                                 width: Self.markerSize.width, height: height))
+        }
+    }
+
+    /// Draws the markers into a view laid over the editor, whose origin is the
+    /// text view's visible origin.
+    func drawMarkers(color: UIColor) {
+        guard !model.isEmpty, let textView else { return }
+        let inset = textView.textContainerInset
+        let offset = textView.editorContentOffset
+        let visible = textView.editorViewport.offsetBy(dx: -inset.left, dy: -inset.top)
+        let font = UIFont.systemFont(ofSize: 11, weight: .bold)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let label = "⋯" as NSString
+        let labelSize = label.size(withAttributes: attributes)
+        for marker in markerRects(in: visible) {
+            let rect = marker.rect.offsetBy(dx: inset.left - offset.x, dy: inset.top - offset.y)
+            color.withAlphaComponent(0.16).setFill()
+            UIBezierPath(roundedRect: rect, cornerRadius: rect.height / 2).fill()
+            label.draw(at: CGPoint(x: rect.midX - labelSize.width / 2, y: rect.midY - labelSize.height / 2),
+                       withAttributes: attributes)
+        }
+    }
+
+    private func markerFold(at point: CGPoint) -> StructureFold? {
+        guard !model.isEmpty, let textView else { return nil }
+        let inset = textView.textContainerInset
+        let containerPoint = CGPoint(x: point.x - inset.left, y: point.y - inset.top)
+        let probe = CGRect(x: 0, y: containerPoint.y - 40, width: textView.textContainer.size.width, height: 80)
+        return markerRects(in: probe).first { $0.rect.insetBy(dx: -8, dy: -8).contains(containerPoint) }?.fold
+    }
+
+    @objc private func handleMarkerTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended,
+              let fold = markerFold(at: recognizer.location(in: recognizer.view)) else { return }
+        changeFolds { model.reveal(NSRange(location: fold.hiddenStartUTF16, length: 0)) }
+    }
+
+    /// A tap in the gutter toggles the fold that starts on that line.
+    func handleGutterTap(at point: CGPoint, in gutter: UIView) {
+        guard isAvailable, let textView else { return }
+        let containerY = point.y + textView.editorContentOffset.y - textView.textContainerInset.top
+        let layoutManager = textView.layoutManager
+        guard layoutManager.numberOfGlyphs > 0 else { return }
+        let glyph = layoutManager.glyphIndex(for: CGPoint(x: 1, y: containerY), in: textView.textContainer)
+        let fragment = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        guard containerY >= fragment.minY - 2, containerY <= fragment.maxY + 2 else { return }
+        let character = visibleCharacterIndex(for: layoutManager.characterIndexForGlyph(at: glyph))
+        let text = textView.textStorage.string as NSString
+        let lineStart = text.lineRange(for: NSRange(location: min(character, text.length), length: 0)).location
+        toggleFold(lineStart: lineStart)
+    }
+}
+
+extension StructureFoldController: UIGestureRecognizerDelegate {
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === markerTapRecognizer else { return true }
+        return markerFold(at: gestureRecognizer.location(in: gestureRecognizer.view)) != nil
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+}
+
+extension StructureFoldController: @preconcurrency NSLayoutManagerDelegate {
+    func layoutManager(
+        _ layoutManager: NSLayoutManager,
+        shouldGenerateGlyphs glyphs: UnsafePointer<CGGlyph>,
+        properties: UnsafePointer<NSLayoutManager.GlyphProperty>,
+        characterIndexes: UnsafePointer<Int>,
+        font: UIFont,
+        forGlyphRange glyphRange: NSRange
+    ) -> Int {
+        let count = glyphRange.length
+        guard count > 0, !model.isEmpty,
+              model.hidesText(from: characterIndexes[0], to: characterIndexes[count - 1] + 1) else { return 0 }
+        var adjusted = [NSLayoutManager.GlyphProperty](repeating: [], count: count)
+        for index in 0..<count {
+            adjusted[index] = model.visibleFold(hiding: characterIndexes[index]) == nil ? properties[index] : .null
+        }
+        adjusted.withUnsafeBufferPointer { buffer in
+            layoutManager.setGlyphs(glyphs, properties: buffer.baseAddress!, characterIndexes: characterIndexes,
+                                    font: font, forGlyphRange: glyphRange)
+        }
+        return count
+    }
+
+    func layoutManager(
+        _ layoutManager: NSLayoutManager,
+        shouldUse action: NSLayoutManager.ControlCharacterAction,
+        forControlCharacterAt characterIndex: Int
+    ) -> NSLayoutManager.ControlCharacterAction {
+        model.visibleFold(hiding: characterIndex) == nil ? action : .zeroAdvancement
+    }
+
+    func layoutManager(
+        _ layoutManager: NSLayoutManager,
+        shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<CGRect>,
+        lineFragmentUsedRect: UnsafeMutablePointer<CGRect>,
+        baselineOffset: UnsafeMutablePointer<CGFloat>,
+        in textContainer: NSTextContainer,
+        forGlyphRange glyphRange: NSRange
+    ) -> Bool {
+        // A fragment holding only folded text takes no height.
+        guard !model.isEmpty, glyphRange.length > 0 else { return false }
+        let characters = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        guard let fold = model.visibleFold(hiding: characters.location),
+              NSMaxRange(characters) <= fold.hiddenEndUTF16 else { return false }
+        lineFragmentRect.pointee.size.height = 0
+        lineFragmentUsedRect.pointee.size.height = 0
+        return true
     }
 }
 

@@ -101,7 +101,7 @@ enum EditorLoadHelper {
         "log", "vim", "ipynb", "java", "kt", "kts", "go", "rb", "rs", "ps1", "psm1",
         "html", "htm", "xhtml", "ee", "exp", "tmpl", "css", "c", "cpp", "cc", "hpp", "hh", "h",
         "m", "mm", "cs", "json", "jsonc", "json5", "ndjson", "md", "markdown", "env", "proto",
-        "graphql", "gql", "rst", "conf", "nginx", "cob", "cbl", "cobol", "sh", "bash", "zsh", "fish", "pl", "pm", "lua", "r",
+        "graphql", "gql", "rst", "conf", "nginx", "cob", "cbl", "cobol", "sh", "bash", "zsh", "fish", "pl", "pm", "lua", "r", "meierscript",
         "tf", "tfvars", "hcl", "xcconfig", "strings", "stringsdict", "jsx",
         "typ", "tex", "latex", "bib", "sty", "cls", "vasp", "isoviz", "upf", "xyz", "xsf"
     ]
@@ -759,6 +759,7 @@ class EditorViewModel {
     private static let deferredLanguageDetectionSampleUTF16Length = 180_000
     private static let largeContentLanguageDetectionSampleUTF16Length = 120_000
     private static let networkVolumePollingIntervalNanos: UInt64 = 3_000_000_000
+    private static let lowPowerNetworkVolumePollingIntervalNanos: UInt64 = 10_000_000_000
 
     // MARK: - Observable State and Indexes
 
@@ -787,6 +788,8 @@ class EditorViewModel {
     @ObservationIgnored private var externalRefreshStatusClearTask: Task<Void, Never>?
     @ObservationIgnored private var networkVolumePollingTask: Task<Void, Never>?
     @ObservationIgnored private var networkVolumePollingCandidatePaths: Set<String> = []
+    @ObservationIgnored private var networkVolumePolledURLs: [URL] = []
+    @ObservationIgnored private var isNetworkVolumePollingSuspended = false
     @ObservationIgnored private lazy var openDocumentObservationCenter = OpenDocumentObservationCenter { [weak self] url in
         Task { @MainActor [weak self] in
             self?.handleObservedLocalFileChange(at: url)
@@ -1495,6 +1498,7 @@ class EditorViewModel {
         "mkdn": "markdown",
         "mdx": "markdown",
         "typ": "typst",
+        "meierscript": "meierscript",
         "tex": "tex",
         "latex": "tex",
         "bib": "tex",
@@ -2707,6 +2711,7 @@ class EditorViewModel {
         networkVolumePollingCandidatePaths = candidatePaths
         networkVolumePollingTask?.cancel()
         networkVolumePollingTask = nil
+        networkVolumePolledURLs = []
         guard !uniqueURLs.isEmpty else { return }
 
         let candidates = Array(uniqueURLs.values)
@@ -2714,16 +2719,53 @@ class EditorViewModel {
             let polledURLs = await Task.detached(priority: .utility) {
                 candidates.filter { Self.requiresExternalChangePolling(at: $0) }
             }.value
-            guard !Task.isCancelled, !polledURLs.isEmpty else { return }
+            guard !Task.isCancelled, let self, !polledURLs.isEmpty else { return }
+            self.networkVolumePolledURLs = polledURLs
+            // While the app is inactive the loop stays stopped; activation
+            // starts it with an immediate check.
+            self.networkVolumePollingTask = self.isNetworkVolumePollingSuspended
+                ? nil
+                : self.makeNetworkVolumePollingLoop(for: polledURLs, pollImmediately: false)
+        }
+    }
 
+    /// Network and SMB volumes deliver no file presenter events, so their open
+    /// documents are polled. Polling stops while the app is inactive, because
+    /// nobody sees the result, and resumes with an immediate check.
+    func setNetworkVolumePollingSuspended(_ suspended: Bool) {
+        guard suspended != isNetworkVolumePollingSuspended else { return }
+        isNetworkVolumePollingSuspended = suspended
+        if suspended {
+            // Before the volume check finishes there are no polled URLs yet;
+            // that task then sees the suspension and does not start a loop.
+            guard !networkVolumePolledURLs.isEmpty else { return }
+            networkVolumePollingTask?.cancel()
+            networkVolumePollingTask = nil
+        } else if !networkVolumePolledURLs.isEmpty, networkVolumePollingTask == nil {
+            networkVolumePollingTask = makeNetworkVolumePollingLoop(for: networkVolumePolledURLs, pollImmediately: true)
+        }
+    }
+
+    static func networkVolumePollingInterval(lowPowerModeEnabled: Bool) -> UInt64 {
+        lowPowerModeEnabled ? lowPowerNetworkVolumePollingIntervalNanos : networkVolumePollingIntervalNanos
+    }
+
+    private func makeNetworkVolumePollingLoop(for urls: [URL], pollImmediately: Bool) -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
+            if pollImmediately {
+                _ = await self?.pollOpenDocumentsForExternalChanges(at: urls)
+            }
             while !Task.isCancelled {
+                let interval = Self.networkVolumePollingInterval(
+                    lowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled
+                )
                 do {
-                    try await Task.sleep(nanoseconds: Self.networkVolumePollingIntervalNanos)
+                    try await Task.sleep(nanoseconds: interval)
                 } catch {
                     return
                 }
                 guard !Task.isCancelled else { return }
-                _ = await self?.pollOpenDocumentsForExternalChanges(at: polledURLs)
+                _ = await self?.pollOpenDocumentsForExternalChanges(at: urls)
             }
         }
     }
@@ -3729,8 +3771,9 @@ class EditorViewModel {
         // A known filename is a stronger signal than document prose. This also
         // repairs restored tabs whose legacy session metadata did not retain the
         // filename-derived lock before the first edit.
-        let nameExt = URL(fileURLWithPath: tabs[index].name).pathExtension.lowercased()
-        if let extLang = languageMap[nameExt], !extLang.isEmpty {
+        let nameURL = URL(fileURLWithPath: tabs[index].name)
+        if let extLang = LanguageDetector.shared.preferredLanguage(for: nameURL) ??
+            languageMap[nameURL.pathExtension.lowercased()], !extLang.isEmpty {
             // If extension says C# but content looks Swift-ish, preserve the
             // existing compatibility behavior for misnamed Swift documents.
             if extLang == "csharp" {
@@ -3917,8 +3960,20 @@ class EditorViewModel {
     }
 
     // Returns whitespace-delimited word count for status display.
-    func wordCount(for text: String) -> Int {
-        text.split(whereSeparator: \.isWhitespace).count
+    nonisolated static func wordCount(for text: String) -> Int {
+        // Same result as `split(whereSeparator: \.isWhitespace).count` without
+        // allocating a substring per word.
+        var count = 0
+        var isInWord = false
+        for character in text {
+            if character.isWhitespace {
+                isInWord = false
+            } else if !isInWord {
+                isInWord = true
+                count += 1
+            }
+        }
+        return count
     }
 
     private func debugLog(_ message: String) {

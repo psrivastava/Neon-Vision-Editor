@@ -21,6 +21,8 @@ final class MacDocumentContentController: NSViewController {
         /// Used by the bottom-placement markdown preview so the editor keeps
         /// its full width.
         var bottomContent: (() -> AnyView)?
+        /// Bottom panel above the status row, such as the MeierScript console.
+        var console: (() -> AnyView)?
         var status: (() -> AnyView)?
         var find: (() -> AnyView)?
         var contentInsets = NSEdgeInsets()
@@ -62,6 +64,7 @@ final class MacDocumentContentController: NSViewController {
             editors.setAccessibilityLabel(splitGroup ? NSLocalizedString("Split editor", comment: "Editor accessibility group") : nil)
         }
         let header = updateAccessory("header", factory: configuration.header)
+        let console = updateAccessory("console", factory: configuration.console)
         let status = updateAccessory("status", factory: configuration.status)
         let find = updateAccessory("find", factory: configuration.find)
         // Intrinsic height: the SwiftUI content sets its own frame so the
@@ -100,7 +103,10 @@ final class MacDocumentContentController: NSViewController {
         contentContainer.install(content, insets: configuration.contentInsets, maximumWidth: configuration.maximumEditorWidth)
         contentContainer.setContentHuggingPriority(.init(1), for: .vertical)
         contentContainer.setContentCompressionResistancePriority(.init(1), for: .vertical)
-        Self.install([header, contentContainer, bottom, status, find].compactMap { $0 }, in: column)
+        // Both bottom pane concepts stack above the status row. `bottom`
+        // (fork) is the side-vs-bottom preview; `console` (upstream) is the
+        // MeierScript run console.
+        Self.install([header, contentContainer, bottom, console, status, find].compactMap { $0 }, in: column)
     }
 
     private func updateAccessory(_ key: String, factory: (() -> AnyView)?, fillsHeight: Bool = false) -> NSView? {

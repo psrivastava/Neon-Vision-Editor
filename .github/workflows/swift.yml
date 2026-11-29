@@ -97,12 +97,13 @@ jobs:
             -only-testing:"Neon Vision EditorTests/ProjectTreePerformanceTests" \
             -only-testing:"Neon Vision EditorTests/BoundedLRUCacheTests" \
             -only-testing:"Neon Vision EditorTests/MarkdownPreviewContentUpdateTests" \
+            -only-testing:"Neon Vision EditorTests/MarkdownMathRendererTests" \
             -only-testing:"Neon Vision EditorTests/VirtualEditorPerformanceTests" \
             test
 
       - name: Upload virtual editor performance results
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: virtual-editor-performance-${{ github.run_id }}
           path: ${{ runner.temp }}/VirtualEditorPerformance.xcresult
@@ -147,6 +148,7 @@ jobs:
             "Project/Sources/Neon Vision Editor/Core/NVELock.swift" \
             "Project/Sources/Neon Vision Editor/Core/SyntaxHighlighting.swift" \
             "Project/Sources/Neon Vision Editor/Core/HTMLSyntaxHighlighting.swift" \
+            "Project/Sources/Neon Vision Editor/Core/MeierScriptLanguage.swift" \
             "Project/Sources/Neon Vision Editor/UI/EditorTextView+RuntimePolicy.swift" \
             scripts/ci/run_syntax_highlighting_regressions.swift \
             -o "$RUNNER_TEMP/syntax-highlighting-regressions"

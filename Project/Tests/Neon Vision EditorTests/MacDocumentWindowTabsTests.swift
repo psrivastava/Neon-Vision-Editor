@@ -253,6 +253,45 @@ final class MacDocumentWindowTabsTests: XCTestCase {
         XCTAssertEqual(persisted, ["other"], "Without a registered editor there is no session owner")
     }
 
+    /// #1085: a restored background tab builds its editor only when selected,
+    /// often because its parent tab was just closed. Mounting must not regroup
+    /// the tab into that closed parent, which raises inside AppKit.
+    func testMountingShellAfterParentClosesDoesNotRegroupIntoClosedParent() throws {
+        let store = immediateStore()
+        let source = MacDocumentTabPolicy.makeWindowModel()
+        let sourceWindow = window("Closed parent")
+        var pendingID: UUID?
+        var child: EditorViewModel?
+        var childWindow: NSWindow?
+        store.register(source, window: sourceWindow) { id in
+            pendingID = id
+            child = store.takePendingModel(for: id)
+            childWindow = store.presentPendingWindow(for: id) { NSView() }
+        }
+        defer {
+            if let child { store.unregister(child) }
+            childWindow?.close(); sourceWindow.close()
+        }
+        sourceWindow.makeKeyAndOrderFront(nil)
+        source.addNewTab()
+        let shellWindow = try XCTUnwrap(childWindow)
+        let id = try XCTUnwrap(pendingID)
+        XCTAssertTrue(shellWindow.tabGroup === sourceWindow.tabGroup, "The shell joins its parent's group at creation")
+
+        store.unregister(source)
+        sourceWindow.close()
+        let groupAfterClose = shellWindow.tabGroup
+
+        // The selected shell builds its editor, which consumes the pending
+        // owner again and registers its window.
+        let owner = try XCTUnwrap(store.takePendingModel(for: id))
+        store.register(owner, window: shellWindow) { _ in }
+
+        XCTAssertTrue(shellWindow.tabGroup === groupAfterClose, "Mounting must not move the tab to another group")
+        XCTAssertFalse(shellWindow.tabGroup?.windows.contains(where: { $0 === sourceWindow }) ?? false,
+                       "The closed parent must not regain the mounted tab")
+    }
+
     func testClosedOwnerStopsSurfaceWorkAndIsNotCachedAgain() {
         let store = immediateStore()
         let model = MacDocumentTabPolicy.makeWindowModel()
@@ -275,6 +314,61 @@ final class MacDocumentWindowTabsTests: XCTestCase {
         store.bindToolbar(MacDocumentToolbar(owner: model, groups: [], isVisible: true, label: { $0 },
             control: { _ in AnyView(EmptyView()) }, overflow: { _ in AnyView(EmptyView()) }), to: lateToolbarWindow)
         XCTAssertNil(lateToolbarWindow.toolbar, "A closed document must not bind a new toolbar coordinator")
+    }
+
+    /// A toolbar group copies its items' menu forms while it checks for
+    /// overflow during a window resize. Copying a hosting menu traps in
+    /// `NSHostingMenu.init(title:)` (#1055), so no menu form may hold one.
+    func testToolbarOverflowMenuFormsCopyWithoutHostingMenus() throws {
+        final class Fired { var ids: [String] = [] }
+        let fired = Fired()
+        func item(_ content: some View) -> MacDocumentToolbar.Item {
+            let item = MacDocumentToolbar.Item(itemIdentifier: .init("overflowTest"))
+            item.label = "Overflow Test"
+            item.makeOverflow = { AnyView(content) }
+            return item
+        }
+        func assertPlain(_ menu: NSMenu?, line: UInt = #line) {
+            guard let menu else { return }
+            XCTAssertTrue(type(of: menu) == NSMenu.self, "\(type(of: menu)) must not reach AppKit's copy", line: line)
+            for entry in menu.items { assertPlain(entry.submenu, line: line) }
+        }
+        func perform(_ entry: NSMenuItem?) throws {
+            let entry = try XCTUnwrap(entry)
+            let action = try XCTUnwrap(entry.action)
+            XCTAssertTrue(NSApp.sendAction(action, to: entry.target, from: entry))
+        }
+
+        let several = item(Group {
+            Button("One") { fired.ids.append("one") }
+            Button("Two") { fired.ids.append("two") }
+        })
+        let severalForm = try XCTUnwrap(several.menuFormRepresentation)
+        XCTAssertEqual(severalForm.title, "Overflow Test")
+        XCTAssertEqual(severalForm.submenu?.items.map(\.title), ["One", "Two"])
+        assertPlain(severalForm.submenu)
+        let severalCopy = try XCTUnwrap(severalForm.copy() as? NSMenuItem)
+        XCTAssertEqual(severalCopy.submenu?.items.map(\.title), ["One", "Two"])
+        try perform(severalCopy.submenu?.items.last)
+
+        let nested = item(Menu("Layout") {
+            Button("Left") { fired.ids.append("left") }
+            Button("Right") { fired.ids.append("right") }
+        })
+        let nestedForm = try XCTUnwrap(nested.menuFormRepresentation)
+        XCTAssertEqual(nestedForm.title, "Layout")
+        XCTAssertEqual(nestedForm.submenu?.items.map(\.title), ["Left", "Right"])
+        assertPlain(nestedForm.submenu)
+        let nestedCopy = try XCTUnwrap(nestedForm.copy() as? NSMenuItem)
+        try perform(nestedCopy.submenu?.items.first)
+
+        let single = item(Button("Only") { fired.ids.append("only") })
+        let singleForm = try XCTUnwrap(single.menuFormRepresentation)
+        XCTAssertEqual(singleForm.title, "Only")
+        XCTAssertNil(singleForm.submenu)
+        try perform(singleForm.copy() as? NSMenuItem)
+
+        XCTAssertEqual(fired.ids, ["two", "left", "only"])
     }
 
     /// Each native tab's window owns one document, so Side by Side and Compare
@@ -629,6 +723,65 @@ final class MacDocumentWindowTabsTests: XCTestCase {
         XCTAssertTrue(parent.tabGroup?.windows.contains(added) == true)
         XCTAssertTrue(parent.tabGroup?.selectedWindow === parent)
         XCTAssertEqual(parent.addTabCalls, 0, "An existing tab group must not repeat the window-level attach/order path")
+    }
+
+    /// #940: session restore opens every file from the first window. Each
+    /// tab must follow the previously opened one, not jump next to the
+    /// parent, or the restored order is reversed on every relaunch.
+    func testTabsOpenedFromOneWindowKeepTheirOpeningOrder() throws {
+        let store = immediateStore()
+        let source = MacDocumentTabPolicy.makeWindowModel()
+        let parent = window("Parent")
+        let added = [window("First"), window("Second"), window("Third")]
+        var children: [EditorViewModel] = []
+        defer {
+            children.forEach(store.unregister)
+            store.unregister(source)
+            added.forEach { $0.close() }
+            parent.close()
+        }
+        store.register(source, window: parent) { id in
+            if let child = store.takePendingModel(for: id) { children.append(child) }
+            store.attachPendingWindow(added[children.count - 1], for: id)
+        }
+        for _ in added { source.addNewTab() }
+        XCTAssertEqual(children.count, added.count)
+        // Compare identities: registering the source model retitles the parent.
+        let expected: [NSWindow] = [parent] + added
+        XCTAssertEqual(parent.tabGroup?.windows.map(ObjectIdentifier.init), expected.map(ObjectIdentifier.init))
+    }
+
+    /// #875: on quit AppKit closes each tab window and selects the next one.
+    /// An editor first attaching to its window during that pass must not
+    /// regroup it into the closing tab group, which raises in AppKit.
+    func testEditorAttachingDuringTerminationDoesNotRegroupTabs() throws {
+        let store = immediateStore()
+        let source = MacDocumentTabPolicy.makeWindowModel()
+        let parent = MetadataWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+            styleMask: [.titled, .closable], backing: .buffered, defer: true)
+        parent.isReleasedWhenClosed = false
+        let late = window("Attaches during quit")
+        var child: EditorViewModel?
+        var pendingID: UUID?
+        defer {
+            if let child { store.unregister(child) }
+            store.unregister(source); late.close(); parent.close()
+        }
+        store.register(source, window: parent) { id in
+            pendingID = id
+            child = store.takePendingModel(for: id)
+        }
+        source.addNewTab()
+        let shell = try XCTUnwrap(child)
+        parent.addTabCalls = 0
+
+        store.beginTermination()
+        store.attachPendingWindow(late, for: try XCTUnwrap(pendingID))
+        store.register(shell, window: late) { _ in }
+
+        XCTAssertEqual(parent.addTabCalls, 0)
+        XCTAssertFalse(parent.tabGroup?.windows.contains(late) == true)
+        XCTAssertFalse(late.isVisible, "A window attaching during quit must not be ordered back on screen")
     }
 
     private final class TabCloseDelegate: NSObject, NSWindowDelegate {

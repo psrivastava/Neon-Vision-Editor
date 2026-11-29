@@ -98,6 +98,11 @@ final class MacDocumentWindowTabs {
     private var entries: [ObjectIdentifier: Entry] = [:]
     private var pending: [UUID: Pending] = [:]
     private var parents: [ObjectIdentifier: Parent] = [:]
+    // The tab most recently attached from each parent window. Opening several
+    // files from one window, as session restore does, appends each new tab
+    // after the previous one instead of right after the parent, which
+    // reversed the restored tab order on every relaunch (#940).
+    private var lastAttachedChildren: [ObjectIdentifier: Parent] = [:]
     private var order: [ObjectIdentifier] = []
     private var projectPreviewSessions: [ObjectIdentifier: MarkdownProjectPreviewSession] = [:]
     private var presentationStates: [ObjectIdentifier: EditorDocumentPresentationState] = [:]
@@ -338,26 +343,50 @@ final class MacDocumentWindowTabs {
 
     func takePendingModel(for id: UUID) -> EditorViewModel? {
         guard let item = pending[id] else { return nil }
-        if let parent = item.parent { parents[ObjectIdentifier(item.model)] = Parent(parent) }
+        // A shell from presentPendingWindow is already grouped. Its editor is
+        // built later, on selection, when the parent tab may have closed;
+        // regrouping into that closed window raises in AppKit (#1085).
+        if let parent = item.parent, windowControllers[ObjectIdentifier(item.model)] == nil {
+            parents[ObjectIdentifier(item.model)] = Parent(parent)
+        }
         return item.model
     }
+
+    /// True while a registered editor can persist the shared session.
+    var hasSessionOwner: Bool { persistingOwner() != nil }
 
     /// Attach at the scene root, before AppKit presents the window. Waiting for
     /// the editor's registration allows SwiftUI to display a standalone window.
     func attachPendingWindow(_ window: NSWindow, for id: UUID) {
-        guard let item = pending[id], let parent = item.parent, parent !== window else { return }
+        // AppKit closes every tab window on quit. Grouping a window into a
+        // closing tab group then raises inside NSWindowStackController (#875).
+        guard !isTerminating, let item = pending[id], let parent = item.parent, parent !== window else { return }
         window.tabbingIdentifier = MacDocumentTabPolicy.tabbingIdentifier
         window.tabbingMode = MacDocumentTabPolicy.preferredTabbingMode
         if window.tabGroup !== parent.tabGroup || window.tabGroup == nil {
-            if let group = parent.tabGroup, let index = group.windows.firstIndex(where: { $0 === parent }) {
-                // Insert restored/background tabs without selecting and ordering
-                // each window. Only the requested final selection is presented.
-                group.insertWindow(window, at: index + 1)
-            } else {
-                parent.addTabbedWindow(window, ordered: .above)
-            }
+            attach(window, toGroupOf: parent)
         }
         parents.removeValue(forKey: ObjectIdentifier(item.model))
+    }
+
+    /// Adds `window` to `parent`'s tab group after the tabs already opened
+    /// from `parent`, so tabs keep the order in which they were opened.
+    private func attach(_ window: NSWindow, toGroupOf parent: NSWindow) {
+        let parentID = ObjectIdentifier(parent)
+        var anchor = parent
+        if let previous = lastAttachedChildren[parentID]?.window, previous !== window,
+           let group = parent.tabGroup, group.windows.contains(where: { $0 === previous }) {
+            anchor = previous
+        }
+        if let group = parent.tabGroup, let index = group.windows.firstIndex(where: { $0 === anchor }) {
+            // Insert restored/background tabs without selecting and ordering
+            // each window. Only the requested final selection is presented.
+            group.insertWindow(window, at: index + 1)
+        } else {
+            anchor.addTabbedWindow(window, ordered: .above)
+        }
+        lastAttachedChildren = lastAttachedChildren.filter { $0.value.window != nil }
+        lastAttachedChildren[parentID] = Parent(window)
     }
 
     func noteBecameKey(_ model: EditorViewModel) {
@@ -419,13 +448,17 @@ final class MacDocumentWindowTabs {
             guard let model else { return }
             self?.reveal(model)
         }
+        // Fork: skip native regroup when in-app tabs are the display path.
+        // Upstream v2.2.7 added !isTerminating + entries check to prevent
+        // restored tabs from regrouping into a window that has already closed.
         if !MacDocumentTabPolicy.forkInAppTabsEnabled,
-           let parent = parents.removeValue(forKey: identity)?.window, parent !== window {
+           let parent = parents.removeValue(forKey: identity)?.window, parent !== window, !isTerminating,
+           entries.values.contains(where: { $0.window === parent }) {
             if window.tabGroup !== parent.tabGroup || window.tabGroup == nil {
-                parent.addTabbedWindow(window, ordered: .above)
+                attach(window, toGroupOf: parent)
             }
         }
-        if wasPending, windowControllers[identity] == nil, !isPresentingPendingWindow,
+        if wasPending, !isTerminating, windowControllers[identity] == nil, !isPresentingPendingWindow,
            pending.isEmpty, let selectionToReveal,
            let selectedWindow = entries[selectionToReveal]?.window {
             selectedWindow.makeKeyAndOrderFront(nil)

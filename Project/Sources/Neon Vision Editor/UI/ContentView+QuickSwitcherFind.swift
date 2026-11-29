@@ -11,6 +11,26 @@ struct FindInFilesReplacementPreview: Identifiable {
     var fileCount: Int { Set(matches.map { $0.fileURL.standardizedFileURL.path }).count }
 }
 
+/// Holds Quick Open's recent files between query keystrokes. Loading them
+/// reads preferences, checks each path on disk, and resolves bookmarks, so it
+/// only reruns when the recents change or the switcher is opened again.
+final class QuickSwitcherRecentFilesCache {
+    private var token: UUID?
+    private var items: [RecentFilesStore.Item] = []
+
+    func items(for token: UUID) -> [RecentFilesStore.Item] {
+        if self.token != token {
+            items = RecentFilesStore.items(limit: 12)
+            self.token = token
+        }
+        return items
+    }
+
+    func invalidate() {
+        token = nil
+    }
+}
+
 // MARK: - Quick Switcher, Compare, and Find in Files
 
 extension ContentView {
@@ -38,15 +58,15 @@ extension ContentView {
 
     var filteredDocumentSymbols: [DocumentSymbolItem] {
         let query = goToSymbolQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return documentSymbols }
-        return documentSymbols.filter { item in
+        guard !query.isEmpty else { return goToSymbolItems }
+        return goToSymbolItems.filter { item in
             item.title.localizedCaseInsensitiveContains(query)
                 || (item.line.map { String($0).contains(query) } ?? false)
         }
     }
 
     var quickSwitcherItems: [QuickFileSwitcherPanel.Item] {
-        _ = recentFilesRefreshToken
+        let recentFiles = quickSwitcherRecentFilesCache.items(for: recentFilesRefreshToken)
         var items: [QuickFileSwitcherPanel.Item] = []
         let fileURLSet = Set(viewModel.tabs.compactMap { $0.fileURL?.standardizedFileURL.path })
         let commandItems: [QuickFileSwitcherPanel.Item] = [
@@ -101,9 +121,13 @@ extension ContentView {
             )
         }
 
-        for recent in RecentFilesStore.items(limit: 12) {
+        // Tracks appended "file:" IDs so project-file deduplication stays O(1)
+        // per entry instead of rescanning `items` for every indexed file.
+        var fileItemIDs = Set<String>()
+        for recent in recentFiles {
             let standardized = recent.url.standardizedFileURL.path
             if fileURLSet.contains(standardized) { continue }
+            fileItemIDs.insert("file:\(standardized)")
             items.append(
                 QuickFileSwitcherPanel.Item(
                     id: "file:\(standardized)",
@@ -119,7 +143,7 @@ extension ContentView {
             for url in quickSwitcherProjectFileURLs {
                 let standardized = url.standardizedFileURL.path
                 if fileURLSet.contains(standardized) { continue }
-                if items.contains(where: { $0.id == "file:\(standardized)" }) { continue }
+                guard fileItemIDs.insert("file:\(standardized)").inserted else { continue }
                 items.append(
                     QuickFileSwitcherPanel.Item(
                         id: "file:\(standardized)",
@@ -135,7 +159,7 @@ extension ContentView {
                 let standardized = entry.standardizedPath
                 let subtitle = entry.relativePath == entry.displayName ? standardized : entry.relativePath
                 if fileURLSet.contains(standardized) { continue }
-                if items.contains(where: { $0.id == "file:\(standardized)" }) { continue }
+                guard fileItemIDs.insert("file:\(standardized)").inserted else { continue }
                 items.append(
                     QuickFileSwitcherPanel.Item(
                         id: "file:\(standardized)",
@@ -148,6 +172,11 @@ extension ContentView {
             }
         }
 
+        // Resolve recency once instead of scanning the recents list per sort comparison.
+        let recencyScores = Dictionary(
+            quickSwitcherRecentItemIDs.enumerated().map { ($0.element, max(0, 120 - ($0.offset * 5))) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let query = quickSwitcherQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.isEmpty {
             return Array(
@@ -158,7 +187,7 @@ extension ContentView {
                         if leftPinned != rightPinned {
                             return leftPinned > rightPinned
                         }
-                        return quickSwitcherRecencyScore(for: $0.id) > quickSwitcherRecencyScore(for: $1.id)
+                        return recencyScores[$0.id, default: 0] > recencyScores[$1.id, default: 0]
                     }
                     .prefix(300)
             )
@@ -167,7 +196,7 @@ extension ContentView {
         let ranked = items.compactMap { item -> (QuickFileSwitcherPanel.Item, Int)? in
             guard let score = quickSwitcherMatchScore(for: item, query: query) else { return nil }
             let pinBoost = item.isPinned ? 400 : 0
-            return (item, score + quickSwitcherRecencyScore(for: item.id) + pinBoost)
+            return (item, score + recencyScores[item.id, default: 0] + pinBoost)
         }
         .sorted {
             if $0.1 == $1.1 {
@@ -297,6 +326,7 @@ extension ContentView {
             showGoToLine = true
         case "cmd:goto_symbol":
             goToSymbolQuery = ""
+            goToSymbolItems = documentSymbols
             showGoToSymbol = true
         case "cmd:compare_disk":
             compareCurrentTabAgainstDisk()
@@ -379,17 +409,20 @@ extension ContentView {
         guard let selected = viewModel.selectedTab, let other = tabForID(tabID),
               let snapshot = EditorViewModel.compareTabsSnapshot(left: selected, right: other) else { return }
         showCompareTabsPicker = false
+        let ignoresWhitespace = UserDefaults.standard.bool(forKey: DocumentDiffPresentation.ignoresWhitespaceDefaultsKey)
         Task { @MainActor in
-            let diff = await Task.detached(priority: .userInitiated) {
-                DocumentDiffBuilder.build(leftContent: snapshot.leftContent, rightContent: snapshot.rightContent)
+            let presentation = await Task.detached(priority: .userInitiated) {
+                DocumentDiffPresentation.make(
+                    title: snapshot.title,
+                    leftTitle: snapshot.leftTitle,
+                    rightTitle: snapshot.rightTitle,
+                    leftContent: snapshot.leftContent,
+                    rightContent: snapshot.rightContent,
+                    ignoresWhitespace: ignoresWhitespace
+                )
             }.value
             await Task.yield()
-            editorDiffPresentation = DocumentDiffPresentation(
-                title: snapshot.title,
-                leftTitle: snapshot.leftTitle,
-                rightTitle: snapshot.rightTitle,
-                diff: diff
-            )
+            editorDiffPresentation = presentation
 #if os(iOS) || os(visionOS)
             dismissKeyboard()
 #endif
@@ -423,15 +456,17 @@ extension ContentView {
 
     @MainActor
     func presentDocumentDiff(_ snapshot: EditorViewModel.DocumentComparisonSnapshot) async {
-        let diff = await Task.detached(priority: .userInitiated) {
-            DocumentDiffBuilder.build(leftContent: snapshot.leftContent, rightContent: snapshot.rightContent)
+        let ignoresWhitespace = UserDefaults.standard.bool(forKey: DocumentDiffPresentation.ignoresWhitespaceDefaultsKey)
+        editorDiffPresentation = await Task.detached(priority: .userInitiated) {
+            DocumentDiffPresentation.make(
+                title: snapshot.title,
+                leftTitle: snapshot.leftTitle,
+                rightTitle: snapshot.rightTitle,
+                leftContent: snapshot.leftContent,
+                rightContent: snapshot.rightContent,
+                ignoresWhitespace: ignoresWhitespace
+            )
         }.value
-        editorDiffPresentation = DocumentDiffPresentation(
-            title: snapshot.title,
-            leftTitle: snapshot.leftTitle,
-            rightTitle: snapshot.rightTitle,
-            diff: diff
-        )
 #if os(iOS) || os(visionOS)
         dismissKeyboard()
 #endif
@@ -462,11 +497,6 @@ extension ContentView {
             quickSwitcherRecentItemIDs = Array(quickSwitcherRecentItemIDs.prefix(30))
         }
         UserDefaults.standard.set(quickSwitcherRecentItemIDs, forKey: quickSwitcherRecentsDefaultsKey)
-    }
-
-    func quickSwitcherRecencyScore(for itemID: String) -> Int {
-        guard let index = quickSwitcherRecentItemIDs.firstIndex(of: itemID) else { return 0 }
-        return max(0, 120 - (index * 5))
     }
 
     func quickSwitcherPathComponents(for item: QuickFileSwitcherPanel.Item) -> [String] {
@@ -953,64 +983,49 @@ extension ContentView {
         )
     }
 
+    /// Line commands edit only the lines the selection touches, in the editor,
+    /// so they keep the selection and register a single undo step.
+    func transformSelectedLines(_ transform: EditorLineTransform) {
+        var userInfo: [String: Any] = [EditorCommandUserInfo.language: currentLanguage]
+        if let documentID = viewModel.selectedTab?.id {
+            userInfo[EditorCommandUserInfo.documentID] = documentID.uuidString
+        }
+#if os(macOS)
+        if let hostWindowNumber {
+            userInfo[EditorCommandUserInfo.windowNumber] = hostWindowNumber
+        }
+#endif
+        NotificationCenter.default.post(
+            name: .transformSelectedLinesRequested,
+            object: transform.rawValue,
+            userInfo: userInfo
+        )
+    }
+
     func duplicateCurrentLine() {
-        guard !requiresMaterializedEditorTransform() else { return }
-        let source = currentContentBinding.wrappedValue
-        let lines = source.components(separatedBy: .newlines)
-        guard !lines.isEmpty else { return }
-        let lastLine = lines.last ?? ""
-        currentContentBinding.wrappedValue = source + "\n" + lastLine
+        transformSelectedLines(.duplicate)
     }
 
     func deleteCurrentLine() {
-        guard !requiresMaterializedEditorTransform() else { return }
-        guard !currentContentBinding.wrappedValue.isEmpty else { return }
-        var lines = currentContentBinding.wrappedValue.components(separatedBy: .newlines)
-        if lines.count > 1 {
-            lines.removeLast()
-            currentContentBinding.wrappedValue = lines.joined(separator: "\n")
-        } else {
-            currentContentBinding.wrappedValue = ""
-        }
+        transformSelectedLines(.delete)
     }
 
     func toggleLineComment() {
-        guard !requiresMaterializedEditorTransform() else { return }
-        let source = currentContentBinding.wrappedValue
-        let commentSymbols: [String: String] = [
-            "swift": "//", "python": "#", "javascript": "//", "typescript": "//",
-            "php": "//", "java": "//", "kotlin": "//", "go": "//", "ruby": "#",
-            "rust": "//", "c": "//", "cpp": "//", "csharp": "//", "objective-c": "//",
-            "bash": "#", "zsh": "#", "sql": "--", "html": "<!--", "css": "/*"
-        ]
-        let sym = commentSymbols[singleLanguage] ?? "//"
-        var lines = source.components(separatedBy: .newlines)
-        let allCommented = lines.allSatisfy { $0.trimmingCharacters(in: .whitespaces).hasPrefix(sym) }
-        for i in lines.indices {
-            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
-            if allCommented {
-                if let range = lines[i].range(of: sym) {
-                    lines[i].removeSubrange(range)
-                }
-            } else {
-                if !trimmed.hasPrefix(sym) {
-                    let leadingWS = lines[i].prefix { $0.isWhitespace }
-                    lines[i] = leadingWS + sym + " " + lines[i].dropFirst(leadingWS.count)
-                }
-            }
-        }
-        currentContentBinding.wrappedValue = lines.joined(separator: "\n")
+        transformSelectedLines(.toggleComment)
     }
 
     func convertSelectionCase(to target: CaseConverter) {
-        guard !requiresMaterializedEditorTransform() else { return }
-        let source = currentContentBinding.wrappedValue
-        currentContentBinding.wrappedValue = target == .upper ? source.uppercased() : source.lowercased()
+        transformSelectedLines(target == .upper ? .uppercase : .lowercase)
     }
 
     enum CaseConverter { case upper, lower }
 
+    /// Sorts the selected lines, or the whole document without a selection.
     func sortSelectedLines() {
+        if hasMultiLineEditorSelection {
+            transformSelectedLines(.sort)
+            return
+        }
         guard !requiresMaterializedEditorTransform() else { return }
         let source = currentContentBinding.wrappedValue
         let lines = source.components(separatedBy: .newlines).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -1018,8 +1033,19 @@ extension ContentView {
     }
 
     func sortSelectedLinesUniquely() {
+        if hasMultiLineEditorSelection {
+            transformSelectedLines(.sortUnique)
+            return
+        }
         guard !requiresMaterializedEditorTransform() else { return }
         currentContentBinding.wrappedValue = Self.sortedUniqueLines(currentContentBinding.wrappedValue)
+    }
+
+    private var hasMultiLineEditorSelection: Bool {
+        guard currentSelectionSnapshotTabID == viewModel.selectedTabID,
+              let range = currentSelectionSnapshotRange,
+              range.length > 0 else { return false }
+        return currentSelectionSnapshotText.contains("\n")
     }
 
     static func sortedUniqueLines(_ source: String) -> String {
@@ -1030,17 +1056,21 @@ extension ContentView {
     }
 
     func joinSelectedLines() {
-        guard !requiresMaterializedEditorTransform() else { return }
-        let source = currentContentBinding.wrappedValue
-        let lines = source.components(separatedBy: .newlines).filter { !$0.isEmpty }
-        currentContentBinding.wrappedValue = lines.joined(separator: " ")
+        transformSelectedLines(.join)
     }
 
     func trimTrailingWhitespaceInDocument() {
         guard !requiresMaterializedEditorTransform() else { return }
         let source = currentContentBinding.wrappedValue
-        let lines = source.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
-        currentContentBinding.wrappedValue = lines.joined(separator: "\n")
+        let trimmed = Self.trimmingTrailingWhitespace(source)
+        guard trimmed != source else { return }
+        currentContentBinding.wrappedValue = trimmed
+    }
+
+    /// Removes spaces and tabs at the end of each line. Indentation and line
+    /// endings stay as they are.
+    static func trimmingTrailingWhitespace(_ source: String) -> String {
+        source.replacingOccurrences(of: "[ \\t]+(?=\\r?\\n|\\r|$)", with: "", options: .regularExpression)
     }
 
     func scheduleWordCountRefresh(for text: String) {
@@ -1052,8 +1082,11 @@ extension ContentView {
         wordCountTask = Task(priority: .utility) {
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled else { return }
-            let lineCount = Self.lineCount(for: snapshot)
-            let wordCount = shouldSkipWordCount ? 0 : viewModel.wordCount(for: snapshot)
+            // Count off the main actor; documents here can reach 280K UTF-16 units.
+            let (lineCount, wordCount) = await Task.detached(priority: .utility) {
+                (Self.lineCount(for: snapshot), shouldSkipWordCount ? 0 : EditorViewModel.wordCount(for: snapshot))
+            }.value
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard viewModel.selectedTabID == expectedTabID else { return }
                 if let expectedContentRevision,

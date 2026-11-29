@@ -208,8 +208,10 @@ enum IOSVerticalToolbarPolicy {
     /// The column for a toolbar on the edge where the system presents vertical
     /// bars, in the coordinates of the safe-area-bounded container. The column
     /// fills that edge's safe-area inset and starts below the status bar and
-    /// camera occlusions. Returns nil when bars are horizontal or no usable
-    /// column remains.
+    /// camera occlusions. Returns nil when bars are horizontal, when no
+    /// status-bar occlusion is reported at the top of the column (its start
+    /// cannot be placed safely, as on iPhone Duo's unfolded display), or when
+    /// no usable column remains.
     nonisolated static func columnFrame(
         edge: HorizontalEdge?,
         containerSize: CGSize,
@@ -224,19 +226,67 @@ enum IOSVerticalToolbarPolicy {
         let midHeight = containerSize.height / 2
         var top: CGFloat = 0
         var bottom = containerSize.height
+        var reportsStatusBar = false
         for occlusion in occlusions where occlusion.maxX > minX && occlusion.minX < maxX {
             if occlusion.midY < midHeight {
                 top = max(top, occlusion.maxY + spacing)
+                // The status bar region starts at the top edge; a camera
+                // cutout below it does not mark where the bar ends.
+                if occlusion.minY <= 0 { reportsStatusBar = true }
             } else {
                 bottom = min(bottom, occlusion.minY - spacing)
             }
         }
-        guard bottom - top >= minimumColumnLength else { return nil }
+        // The system status bar shares this edge. Without its region the
+        // column would start at the top and cover the clock and indicators.
+        guard reportsStatusBar, bottom - top >= minimumColumnLength else { return nil }
         return CGRect(x: minX, y: top, width: width, height: bottom - top)
     }
 }
 
+/// Aligns a trailing preview pane with a fold. On a foldable iPhone, the
+/// system reports the crease as a vertical `.division` reserved region.
+enum IOSHingeSplitPolicy {
+    nonisolated static let minimumEditorWidth: CGFloat = 280
+    nonisolated static let minimumPaneWidth: CGFloat = 280
+
+    /// The frame width for a trailing pane whose outer edge, after
+    /// `trailingInset`, starts at the trailing edge of the one vertical
+    /// division that crosses the container. Returns nil when there is no such
+    /// division, when several are reported, or when either side would be
+    /// narrower than its minimum.
+    nonisolated static func trailingPaneWidth(
+        containerSize: CGSize,
+        divisions: [CGRect],
+        trailingInset: CGFloat
+    ) -> CGFloat? {
+        guard containerSize.width > 0, containerSize.height > 0 else { return nil }
+        let crossing = divisions.filter { division in
+            division.height > division.width &&
+            division.minX > 0 && division.maxX < containerSize.width &&
+            division.minY < containerSize.height && division.maxY > 0
+        }
+        guard crossing.count == 1, let division = crossing.first else { return nil }
+        let paneWidth = containerSize.width - division.maxX - max(0, trailingInset)
+        guard division.minX >= minimumEditorWidth, paneWidth >= minimumPaneWidth else { return nil }
+        return paneWidth
+    }
+}
+
 enum IOSFloatingStatusPolicy {
+    /// On iPhone the keyboard shortcut bar is drawn inside the editor, above
+    /// the keyboard, so the keyboard safe area does not include it. Lift the
+    /// bottom status by the bar's height while it is shown. On iPad the bar is
+    /// the keyboard's input accessory and is already part of that safe area.
+    nonisolated static func bottomInset(
+        isPhone: Bool,
+        keyboardVisible: Bool,
+        accessoryBarShown: Bool,
+        accessoryBarHeight: CGFloat
+    ) -> CGFloat {
+        isPhone && keyboardVisible && accessoryBarShown ? accessoryBarHeight : 0
+    }
+
     nonisolated static func isVisible(
         brainDumpLayoutEnabled: Bool,
         shouldPinToTop: Bool,
@@ -305,6 +355,34 @@ struct MobileFloatingStatusOverlayModifier: ViewModifier {
             .padding(.bottom, (centered ? 8 : 12) + bottomInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: centered ? .bottom : .bottomTrailing)
         }
+    }
+}
+
+/// Publishes the preview pane width that lines the split up with a display
+/// fold, or nil where the system reports none.
+struct IOSHingeSplitReaderModifier: ViewModifier {
+    @Binding var paneWidth: CGFloat?
+    let trailingInset: CGFloat
+
+    func body(content: Content) -> some View {
+#if os(iOS) && IOS_27_1_DUO_LAYOUT
+        if #available(iOS 27.1, *) {
+            let trailingInset = trailingInset
+            content.onGeometryChange(for: CGFloat?.self) { proxy in
+                IOSHingeSplitPolicy.trailingPaneWidth(
+                    containerSize: proxy.size,
+                    divisions: proxy.reservedRegions(kind: .division).map(\.frame),
+                    trailingInset: trailingInset
+                )
+            } action: { width in
+                if paneWidth != width { paneWidth = width }
+            }
+        } else {
+            content
+        }
+#else
+        content
+#endif
     }
 }
 
@@ -817,6 +895,15 @@ struct ContentView: View {
     @AppStorage("SettingsCompletionEnabled") var isAutoCompletionEnabled: Bool = false
     @AppStorage("SettingsCompletionFromDocument") var completionFromDocument: Bool = false
     @AppStorage("SettingsCompletionFromSyntax") var completionFromSyntax: Bool = false
+#if os(macOS)
+    @AppStorage(SystemWordCompletion.enabledDefaultsKey) var isSystemWordCompletionEnabled: Bool = false
+    @AppStorage(CompletionHeuristics.vocabularyCompletionDefaultsKey) var isVocabularyCompletionEnabled: Bool = true
+#endif
+#if os(macOS) && !APP_STORE_BUILD
+    @AppStorage(MeierScriptConsoleDefaults.visibleKey) var isMeierScriptConsoleVisible: Bool = true
+    @AppStorage(MeierScriptConsoleDefaults.scriptVisibleKey) var isScriptConsoleVisible: Bool = false
+    @State var meierScriptConsole = MeierScriptConsoleModel()
+#endif
     @AppStorage("SettingsReopenLastSession") var reopenLastSession: Bool = true
     @AppStorage("SettingsOpenWithBlankDocument") var openWithBlankDocument: Bool = true
     @AppStorage("SettingsShowRecentFilesOnEmptyDocuments") var showRecentFilesOnEmptyDocuments: Bool = true
@@ -849,6 +936,9 @@ struct ContentView: View {
     @State var anthropicAPIToken: String = ""
     @State var openCodeGoAPIToken: String = ""
     @AppStorage("OpenCodeGoModelID") var openCodeGoModelID: String = OpenCodeGoConfig.defaultModel
+    @State var cheaperInferenceAPIToken: String = ""
+    @AppStorage("CheaperInferenceModelID") var cheaperInferenceModelID: String = CheaperInferenceConfig.defaultModel
+    @AppStorage(APIRouteConfig.modelDefaultsKey) var apiRouteModelID: String = APIRouteConfig.defaultModel
 
     // Debounce/cancellation handles for inline completion
     @State var completionDebounceTask: Task<Void, Never>?
@@ -1038,6 +1128,9 @@ struct ContentView: View {
     @State var goToLineInput: String = ""
     @State var showGoToSymbol: Bool = false
     @State var goToSymbolQuery: String = ""
+    // Symbols are captured when Go to Symbol opens so each query keystroke
+    // filters this list instead of rescanning the whole document.
+    @State var goToSymbolItems: [DocumentSymbolItem] = []
     @State var quickSwitcherProjectFileURLs: [URL] = []
     @State var quickSwitcherProjectFileURLRefreshTask: Task<Void, Never>? = nil
     @State var projectFileIndexSnapshot: ProjectFileIndex.Snapshot = .empty
@@ -1091,6 +1184,7 @@ struct ContentView: View {
     @State var pendingProjectFolderRefreshWorkItem: DispatchWorkItem? = nil
     @State var quickSwitcherRecentItemIDs: [String] = []
     @State var recentFilesRefreshToken: UUID = UUID()
+    @State var quickSwitcherRecentFilesCache = QuickSwitcherRecentFilesCache()
     @State var sharedImportsRefreshToken: UUID = UUID()
     @State var currentSelectionSnapshotText: String = ""
     @State var currentSelectionSnapshotRange: NSRange? = nil
@@ -1255,6 +1349,7 @@ struct ContentView: View {
     @State var isBuildingStructuredLog: Bool = false
     @State var structuredLogParseTask: Task<Void, Never>? = nil
     @AppStorage("SettingsProjectNavigatorPlacement") var projectNavigatorPlacementRaw: String = ProjectNavigatorPlacement.trailing.rawValue
+    @AppStorage("SettingsTOCSidebarPlacement") var tocSidebarPlacementRaw: String = ProjectNavigatorPlacement.leading.rawValue
     @AppStorage("SettingsPerformancePreset") var performancePresetRaw: String = PerformancePreset.balanced.rawValue
     @AppStorage("SettingsLargeFileOpenMode") var largeFileOpenModeRaw: String = "deferred"
     @AppStorage("SettingsRemoteSessionsEnabled") private var remoteSessionsEnabled: Bool = false
@@ -1300,6 +1395,7 @@ struct ContentView: View {
     @AppStorage("SharedImportAccessAllowed") var sharedImportAccessAllowed: Bool = false
     @State var showWelcomeTour: Bool = false
     @State var showEditorHelp: Bool = false
+    @State var editorHelpFocusSectionKey: String?
     @State var showInAppChangelog: Bool = false
     @State var showSupportPromptSheet: Bool = false
     @State var showSharedImportAccessExplanation: Bool = false
@@ -1356,6 +1452,7 @@ struct ContentView: View {
     @State private var didRunInitialWindowLayoutSetup: Bool = false
     @State private var pendingLargeFileModeReevaluation: DispatchWorkItem? = nil
     @State var liveContainerWidth: CGFloat = 0
+    @State var hingeSplitPreviewPaneWidth: CGFloat? = nil
     @State var recoverySnapshotIdentifier: String = UUID().uuidString
     @AppStorage("SettingsRecoverUnsavedDrafts") var recoverUnsavedDrafts: Bool = true
     @State var lastCaretLocation: Int = 0
@@ -2240,6 +2337,12 @@ struct ContentView: View {
         didNotifyWindowClosed = true
         MacDocumentWindowTabs.shared.unregister(viewModel)
         persistUnsavedDraftSnapshotIfNeeded()
+        if !MacDocumentWindowTabs.shared.isTerminating, !MacDocumentWindowTabs.shared.hasSessionOwner {
+            // No remaining editor will persist the session (the last window
+            // closed), so drop this document now or it reopens on launch (#1085).
+            lastPersistedSessionSignature = ""
+            persistSessionIfReady()
+        }
         // The closed document must not reopen; let AppKit select the next tab first.
         DispatchQueue.main.async { MacDocumentWindowTabs.shared.persistSessionFromSelectedOwner() }
         onWindowClosed?()
@@ -3062,6 +3165,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: .showQuickSwitcherRequested)) { notif in
                 guard matchesCurrentWindow(notif) else { return }
                 quickSwitcherQuery = ""
+                quickSwitcherRecentFilesCache.invalidate()
                 showQuickSwitcher = true
             }
             .onReceive(NotificationCenter.default.publisher(for: .showGoToLineRequested)) { notif in
@@ -3072,6 +3176,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: .showGoToSymbolRequested)) { notif in
                 guard matchesCurrentWindow(notif) else { return }
                 goToSymbolQuery = ""
+                goToSymbolItems = documentSymbols
                 showGoToSymbol = true
             }
             .onReceive(NotificationCenter.default.publisher(for: .compareCurrentTabAgainstDiskRequested)) { notif in
@@ -3111,8 +3216,7 @@ struct ContentView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .showEditorHelpRequested)) { notif in
                 guard matchesCurrentWindow(notif) else { return }
-                dismissTransientSheetsForCommand()
-                showEditorHelp = true
+                presentEditorHelp(focusSectionKey: notif.object as? String)
             }
             .onReceive(NotificationCenter.default.publisher(for: .showSupportPromptRequested)) { notif in
                 guard matchesCurrentWindow(notif) else { return }
@@ -3218,14 +3322,44 @@ struct ContentView: View {
                 selectedModelRaw = model.rawValue
             }
 
+#if os(macOS) && !APP_STORE_BUILD
+        return withMeierScriptCommands(viewWithPanels)
+#else
         return viewWithPanels
+#endif
     }
+
+    private func presentEditorHelp(focusSectionKey: String?) {
+        dismissTransientSheetsForCommand()
+        editorHelpFocusSectionKey = focusSectionKey
+        showEditorHelp = true
+    }
+
+#if os(macOS) && !APP_STORE_BUILD
+    /// Kept out of the main command chain so it stays cheap to type-check.
+    private func withMeierScriptCommands<Content: View>(_ view: Content) -> some View {
+        view
+            .onReceive(NotificationCenter.default.publisher(for: .runMeierScriptRequested)) { notif in
+                guard matchesCurrentWindow(notif) else { return }
+                performMeierScriptCommand(runs: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .checkMeierScriptSyntaxRequested)) { notif in
+                guard matchesCurrentWindow(notif) else { return }
+                performMeierScriptCommand(runs: false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .toggleMeierScriptConsoleRequested)) { notif in
+                guard matchesCurrentWindow(notif) else { return }
+                toggleScriptConsoleVisibility()
+            }
+    }
+#endif
 
     private func withTypingEvents<Content: View>(_ view: Content) -> some View {
 #if os(macOS)
         view
             .onReceive(NotificationCenter.default.publisher(for: .virtualEditorTextDidChange)) { notification in
-                guard isAutoCompletionEnabled,
+                let usesVocabulary = isVocabularyCompletionEnabled && CompletionHeuristics.usesLocalVocabularyCompletion(for: currentLanguage)
+                guard isAutoCompletionEnabled || isSystemWordCompletionEnabled || usesVocabulary,
                       !viewModel.isBrainDumpMode,
                       !isApplyingCompletion,
                       let rawID = notification.userInfo?[EditorCommandUserInfo.documentID] as? String,
@@ -3233,6 +3367,7 @@ struct ContentView: View {
                       tabID == viewModel.selectedTab?.id,
                       let caret = notification.userInfo?[EditorCommandUserInfo.completionCaretOffset] as? Int,
                       let context = notification.userInfo?[EditorCommandUserInfo.completionContext] as? String else { return }
+                let nextCharacter = notification.userInfo?[EditorCommandUserInfo.completionNextCharacter] as? String ?? ""
                 let signature = "\(tabID.uuidString)|\(caret)|\(context.suffix(32))"
                 guard signature != lastCompletionTriggerSignature else { return }
                 lastCompletionTriggerSignature = signature
@@ -3240,6 +3375,27 @@ struct ContentView: View {
                 completionTask?.cancel()
                 let debounce: TimeInterval = context.utf16.count >= 80_000 ? 0.9 : (context.utf16.count >= 25_000 ? 0.7 : 0.45)
                 completionDebounceTask = Task { @MainActor in
+                    if usesVocabulary {
+                        try? await Task.sleep(nanoseconds: SystemWordCompletion.debounceNanoseconds)
+                        guard !Task.isCancelled else { return }
+                        if performVocabularyCompletion(tabID: tabID, caretLocation: caret, context: context,
+                                                       nextCharacter: nextCharacter) {
+                            lastCompletionTriggerSignature = ""
+                            return
+                        }
+                        guard isAutoCompletionEnabled else { return }
+                    } else if isSystemWordCompletionEnabled {
+                        // The local dictionary lookup is cheap, so it answers
+                        // well before the model debounce elapses.
+                        try? await Task.sleep(nanoseconds: SystemWordCompletion.debounceNanoseconds)
+                        guard !Task.isCancelled else { return }
+                        if performSystemWordCompletion(tabID: tabID, caretLocation: caret, context: context,
+                                                       nextCharacter: nextCharacter) {
+                            lastCompletionTriggerSignature = ""
+                            return
+                        }
+                        guard isAutoCompletionEnabled else { return }
+                    }
                     let delay = UInt64((debounce * 1_000_000_000).rounded())
                     try? await Task.sleep(nanoseconds: delay)
                     guard !Task.isCancelled else { return }
@@ -3755,6 +3911,7 @@ struct ContentView: View {
             }
 #if os(iOS) || os(visionOS)
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                viewModel.setNetworkVolumePollingSuspended(true)
                 persistSessionIfReady()
                 persistUnsavedDraftSnapshotIfNeeded()
                 EditorPreferenceWriter.shared.flushBeforeTermination()
@@ -3819,11 +3976,15 @@ struct ContentView: View {
 
         if !didRunInitialWindowLayoutSetup {
             // Start with sidebars collapsed only once; otherwise toggles can get reset on layout transitions.
-            viewModel.showSidebar = false
+            // On macOS the window attachment can apply the startup restore
+            // before this task runs; collapsing then would discard it.
+            if !didApplyStartupBehavior {
+                viewModel.showSidebar = false
 #if !os(macOS)
-            // macOS document tabs share the project sidebar's visibility.
-            showProjectStructureSidebar = false
+                // macOS document tabs share the project sidebar's visibility.
+                showProjectStructureSidebar = false
 #endif
+            }
 #if os(macOS)
             isToolbarCollapsed = startsWithToolbarCollapsed
 #endif
@@ -4448,8 +4609,9 @@ struct ContentView: View {
                     }
                 }
 #endif
-                .sheet(isPresented: contentView.$showEditorHelp) {
-                    EditorHelpView {
+                .sheet(isPresented: contentView.$showEditorHelp,
+                       onDismiss: { contentView.$editorHelpFocusSectionKey.wrappedValue = nil }) {
+                    EditorHelpView(focusSectionKey: contentView.editorHelpFocusSectionKey) {
                         contentView.$showEditorHelp.wrappedValue = false
                     }
                 }
@@ -5574,7 +5736,7 @@ struct ContentView: View {
         )
 #if os(iOS)
         return Group {
-            if shouldUseMobileSafetyWrap(text: editorTextBinding.wrappedValue as NSString, requestedWrap: false) {
+            if MobileDocumentScanCache.shouldUseMobileSafetyWrap(text: editorTextBinding.wrappedValue) {
                 SegmentedLargeLineEditor(
                     text: editorTextBinding,
                     documentID: tabID,
@@ -5722,14 +5884,19 @@ struct ContentView: View {
     }
 
 #if os(macOS)
+    private var tocSidebarIsTrailing: Bool {
+        tocSidebarPlacementRaw == ProjectNavigatorPlacement.trailing.rawValue
+    }
+
     /// FORK shell redesign: three rounded cards (TOC / editor / project) on a
     /// themed backdrop. The gutters between cards double as resize handles.
+    /// Upstream v2.2.7 added leading/trailing TOC placement (tocSidebarColumn
+    /// wraps sidebarView with the clamped-width frame).
     private var macOSTOCSplitLayout: some View {
         let showProjectPanel = showProjectStructureSidebar && !brainDumpLayoutEnabled && !focusModeEnabled
         return HStack(spacing: 0) {
-            if shouldUseSplitView {
-                sidebarView
-                    .frame(width: clampedTOCSidebarWidth)
+            if shouldUseSplitView && !tocSidebarIsTrailing {
+                tocSidebarColumn
                 tocSidebarResizeHandle
             }
             if showProjectPanel && projectNavigatorPlacement == .leading {
@@ -5746,6 +5913,10 @@ struct ContentView: View {
             if showProjectPanel && projectNavigatorPlacement == .trailing {
                 projectSidebarResizeHandle
                 projectStructureSidebarPanel
+            }
+            if shouldUseSplitView && tocSidebarIsTrailing {
+                tocSidebarResizeHandle
+                tocSidebarColumn
             }
         }
         .padding(6)
@@ -5766,6 +5937,12 @@ struct ContentView: View {
             : Color.black.opacity(0.10)
     }
 
+    private var tocSidebarColumn: some View {
+        sidebarView
+            .frame(width: clampedTOCSidebarWidth)
+            .background(macSidebarColumnBackground)
+    }
+
     private var tocSidebarResizeHandle: some View {
         // Global space: the handle moves as the width changes, so a local
         // translation feeds back into itself and the layout oscillates.
@@ -5775,7 +5952,9 @@ struct ContentView: View {
                 if tocSidebarResizeStartWidth == nil {
                     tocSidebarResizeStartWidth = startWidth
                 }
-                let proposed = startWidth + value.translation.width
+                // A trailing sidebar grows when the divider moves left.
+                let translation = tocSidebarIsTrailing ? -value.translation.width : value.translation.width
+                let proposed = startWidth + translation
                 let clamped = min(max(proposed, minimumTOCSidebarWidth), maximumTOCSidebarWidth)
                 tocSidebarWidth = Double(clamped)
             }
@@ -5826,6 +6005,7 @@ struct ContentView: View {
 #endif
 
     private func handleAppDidBecomeActive() {
+        viewModel.setNetworkVolumePollingSuspended(false)
         if let selectedID = viewModel.selectedTab?.id {
             viewModel.refreshExternalConflictForTab(tabID: selectedID)
         }
@@ -5854,6 +6034,7 @@ struct ContentView: View {
     }
 
     private func handleAppWillResignActive() {
+        viewModel.setNetworkVolumePollingSuspended(true)
         persistSessionIfReady()
         persistUnsavedDraftSnapshotIfNeeded()
     }
@@ -5991,6 +6172,61 @@ struct ContentView: View {
         return pane
     }
 
+#if !APP_STORE_BUILD
+    /// Run console language of the current document, if it can be run.
+    private var scriptConsoleLanguage: ScriptConsoleLanguage? {
+        ScriptConsoleLanguage(languageID: currentLanguage)
+    }
+
+    /// MeierScript keeps its own visibility (shown by default); interpreter
+    /// languages share one that starts hidden.
+    private func scriptConsoleIsShown(for language: ScriptConsoleLanguage) -> Bool {
+        language.isMeierScript ? isMeierScriptConsoleVisible : isScriptConsoleVisible
+    }
+
+    private func setScriptConsoleVisible(_ visible: Bool, for language: ScriptConsoleLanguage) {
+        if language.isMeierScript { isMeierScriptConsoleVisible = visible } else { isScriptConsoleVisible = visible }
+    }
+
+    private func toggleScriptConsoleVisibility() {
+        guard let language = scriptConsoleLanguage else { return }
+        setScriptConsoleVisible(!scriptConsoleIsShown(for: language), for: language)
+    }
+
+    /// The selected runnable tab while its console is shown in this window.
+    private var meierScriptConsoleTab: (tab: TabData, language: ScriptConsoleLanguage)? {
+        guard !brainDumpLayoutEnabled, let language = scriptConsoleLanguage,
+              scriptConsoleIsShown(for: language),
+              let tab = viewModel.selectedTab else { return nil }
+        return (tab, language)
+    }
+
+    private var meierScriptConsoleAppearance: MeierScriptConsoleAppearance {
+        let theme = currentEditorTheme(colorScheme: colorScheme)
+        return MeierScriptConsoleAppearance(
+            background: editorSurfaceBackgroundStyle,
+            text: theme.text,
+            error: Color(nsColor: .systemRed),
+            fontName: editorFontName,
+            fontSize: CGFloat(editorFontSize)
+        )
+    }
+
+    private func performMeierScriptCommand(runs: Bool) {
+        guard let language = scriptConsoleLanguage, runs || language.supportsSyntaxCheck,
+              let tab = viewModel.selectedTab, !tab.isLoadingContent else { return }
+        setScriptConsoleVisible(true, for: language)
+        let source = tab.document.string()
+        let workingDirectory = tab.fileURL?.deletingLastPathComponent()
+        meierScriptConsole.attach(tabID: tab.id, language: language)
+        if runs {
+            meierScriptConsole.run(source: source, workingDirectory: workingDirectory)
+        } else {
+            meierScriptConsole.checkSyntax(source: source, workingDirectory: workingDirectory)
+        }
+    }
+#endif
+
     private func macEditorColumn(
         lineWrap: Binding<Bool>, highlightLine: Bool, bracket: Bool, scope: Bool, scopeBackground: Bool
     ) -> MacDocumentContentController.Configuration {
@@ -6049,6 +6285,26 @@ struct ContentView: View {
                 configuration.secondary?.header = { AnyView(splitEditorPaneHeader(title: secondaryTab.name, showsCloseButton: true)) }
             }
         }
+#if !APP_STORE_BUILD
+        if configuration.replacement == nil, let console = meierScriptConsoleTab {
+            let consoleTab = console.tab
+            let consoleLanguage = console.language
+            configuration.console = {
+                AnyView(MeierScriptConsoleView(
+                    tab: consoleTab,
+                    language: consoleLanguage,
+                    model: meierScriptConsole,
+                    onSelectLine: { moveEditorFromMinimap(to: $0, tabID: consoleTab.id) },
+                    onHide: { setScriptConsoleVisible(false, for: consoleLanguage) },
+                    onShowHelp: {
+                        editorHelpFocusSectionKey = consoleLanguage.helpSectionKey
+                        showEditorHelp = true
+                    },
+                    appearance: meierScriptConsoleAppearance
+                ))
+            }
+        }
+#endif
         if !brainDumpLayoutEnabled { configuration.status = { AnyView(wordCountView) } }
         if showFindReplace { configuration.find = { AnyView(inlineFindBar.frame(maxWidth: .infinity)) } }
         configuration.contentInsets = brainDumpLayoutEnabled ? NSEdgeInsets(top: 40, left: 24, bottom: 40, right: 24) : .init()
@@ -6334,6 +6590,10 @@ struct ContentView: View {
                             )
                     }
                 }
+                .modifier(IOSHingeSplitReaderModifier(
+                    paneWidth: $hingeSplitPreviewPaneWidth,
+                    trailingInset: previewSplitPaneTrailingInset
+                ))
             )
         }
 #endif
@@ -6596,7 +6856,19 @@ struct ContentView: View {
                     phoneToolbarMinimized: usesIOSBottomToolbar && isPhoneBottomToolbarMinimized
                 ),
                 centered: usesIOSBottomToolbar,
-                bottomInset: 0,
+                bottomInset: {
+#if os(iOS)
+                    IOSFloatingStatusPolicy.bottomInset(
+                        isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+                        keyboardVisible: isPhoneSoftwareKeyboardVisible,
+                        // The phone overlay shows Hide Keyboard even with the snippet bar off.
+                        accessoryBarShown: true,
+                        accessoryBarHeight: EditorInputTextView.keyboardToolbarHeight
+                    )
+#else
+                    0
+#endif
+                }(),
                 status: AnyView(floatingStatusPill),
                 bottomToolbar: { width in mobileBottomToolbarOverlay(availableWidth: width) },
                 verticalToolbar: { length in mobileVerticalToolbarOverlay(availableLength: length) }

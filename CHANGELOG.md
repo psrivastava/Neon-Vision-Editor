@@ -6,6 +6,389 @@ The format follows *Keep a Changelog*. Versions use semantic versioning with pre
 
 ## [Unreleased]
 
+## [v2.2.7] - 2026-11-24
+
+### Why Upgrade
+
+- Line commands such as Join Lines, Delete Line, Toggle Comment and Sort Lines change only the lines you selected. Before, they could rewrite the whole document.
+- The Copy button on Markdown preview code blocks works, and single quotes in those code blocks show correctly.
+- On the Mac, closing restored tabs no longer quits the app, and folders you expanded in the project sidebar stay expanded when you open a file.
+
+### Highlights
+
+- Toggle Comment (⌘/), Duplicate Line (⌥⇧⌘↓) and Delete Line (⇧⌘K) in the Mac Editor menu and on the iPad keyboard.
+- The table of contents sidebar can sit on the right of the editor on the Mac, and its text size can be changed.
+
+### Added
+
+- On the Mac, Settings > Layout & Status Bar can place the table of contents sidebar on the right of the editor ([#1087](https://github.com/h3pdesign/Neon-Vision-Editor/issues/1087)).
+- Settings > Layout can make the table of contents text smaller or larger, separately from the project navigator, so more of long headings fits ([#1086](https://github.com/h3pdesign/Neon-Vision-Editor/issues/1086)).
+- Toggle Comment is in the Mac Editor menu and on the iPad keyboard with ⌘/. It uses the comment syntax of the document's language, such as `#` in Python or `<!-- -->` in HTML.
+- Duplicate Line (⌥⇧⌘↓) and Delete Line (⇧⌘K) are in the Mac Editor menu and on the iPad keyboard. They work on the current line or every selected line.
+- More files open with the right syntax highlighting: SCSS and Less, `.cxx` and `.hxx`, JSON Lines and GeoJSON, Xcode storyboards, XIBs and entitlements, and Gemfile, Podfile, Brewfile, Fastfile, Containerfile, Pipfile, `.zshenv` and `.editorconfig`.
+
+### Fixes
+
+- The Copy button on a code block in the Markdown preview copies the code to the clipboard. Before, it did nothing ([#1081](https://github.com/h3pdesign/Neon-Vision-Editor/issues/1081)).
+- A single quote in a Markdown preview code block shows as `'`, not `&#39;` ([#1082](https://github.com/h3pdesign/Neon-Vision-Editor/issues/1082)).
+- On the Mac, closing restored tabs one after another no longer quits the app, and closing the last window keeps its documents from reopening at the next launch ([#1085](https://github.com/h3pdesign/Neon-Vision-Editor/issues/1085)).
+- On the Mac, folders you expanded in the project sidebar stay expanded when you open a file from it. Before, the file opened in a new tab whose sidebar showed every folder collapsed except the one holding the file.
+- Join Lines joins the selected lines, or the current line with the next one. Before, it joined the whole document into one line and dropped blank lines.
+- Duplicate Line, Delete Line, Toggle Comment, Convert to Uppercase or Lowercase and Sort Lines in the command palette change only the selected lines or the current line. Before, they changed the whole document.
+- Trim Trailing Whitespace keeps indentation and Windows line endings. Before, it also removed spaces at the start of each line.
+- The minimap marks only comments as section markers. Before, code lines such as `let sectionCount = 3` or a string containing a marker word such as FIXME showed up as section markers. Trailing comments such as `value = 1 // FIXME: check` still count.
+- The minimap ignores comment markers inside strings, so a URL such as `"https://example.com/FIXME:"` or a Python string `'# FIXME:'` no longer shows up as a section marker.
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved. On the Mac, the project sidebar starts with its folders collapsed once after the update.
+
+### Maintenance
+
+- Development version 2.2.7 (build 1173).
+- develop now includes the v2.2.6 release commit from main, so the next release branch merges cleanly.
+
+## [v2.2.6] - 2026-11-19
+
+### Why Upgrade
+
+- On the Mac, the app no longer quits when a narrow window moves toolbar buttons into the overflow menu.
+- On iPhone and iPad, Choose… next to the editor font opens the system font picker, with previews and search.
+- On iPhone and iPad, any face of an installed font, such as a bold or a light weight, can be the editor font.
+
+### Highlights
+
+- On iPhone and iPad, the system font picker opens on the editor font you use now.
+
+### Added
+
+- On iPhone and iPad, Settings > Editor > Font has a Choose… button that opens the system font picker, with fonts grouped by family, a preview of each and search. Pick any face, such as a bold or a Retina weight, and the editor uses it.
+
+### Fixes
+
+- On the Mac, the app no longer quits when you make a window narrow enough that toolbar buttons move into the overflow menu. This happened on macOS 26 when resizing a window ([#1055](https://github.com/h3pdesign/Neon-Vision-Editor/issues/1055)).
+- On the Mac, MeierScript completion offers your own functions and their parameters, even when declared far above the caret. Before, only functions within about 1,200 characters above the caret were found.
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.2.6 (build 1166).
+- Release preparation now updates the README roadmap's Now entry, which still described v1.4.0.
+
+## [v2.2.5] - 2026-11-18
+
+### Why Upgrade
+
+- On iPhone and iPad, JSON objects and arrays and XML elements can be folded with a tap next to the line number.
+- Compare and the Git panel can ignore whitespace, so changes in indentation or spacing alone stay hidden.
+- On macOS 14 Sonoma, the app opens again instead of crashing at launch.
+
+### Highlights
+
+- On iPhone and iPad, placing the cursor no longer scrolls the text under your finger.
+- With VoiceOver on iPhone and iPad, Fold, Unfold, Fold All and Unfold All are in the Actions rotor.
+- On an iPad keyboard, Fold All (⌥⇧⌘←) and Unfold All (⌥⇧⌘→) work as on the Mac.
+
+### Added
+
+- On iPhone and iPad, JSON and XML files can fold their structure: tap the chevron next to a line number to fold or unfold a block, or tap the ⋯ marker after a folded line to open it. Fold, Fold All and Unfold All are in the text menu, and on an iPad keyboard Fold (⌥⌘←), Unfold (⌥⌘→), Fold All (⌥⇧⌘←) and Unfold All (⌥⇧⌘→) work as on the Mac. With VoiceOver, the same commands are in the Actions rotor. Folding only hides lines: saving, copying across a fold and undo keep the whole document, and Find or Go to Line open the fold they land in.
+- Compare can ignore whitespace: turn on Ignore Whitespace in the compare panel, and lines that differ only in indentation or spacing count as unchanged. JSON exported by two tools with different indentation now highlights only the values that changed. The setting is remembered and works for Compare with Tab, Compare with Disk and the Git panel's change and commit diffs on Mac, iPhone and iPad.
+
+### Fixes
+
+- On the Mac, the integrated terminal starts without a stray `%` line and without a wrapped banner: zsh now gets the panel's real width, and the banner is a short "zsh in <folder>" line with the home folder shown as `~`. iCloud Drive folders show by name instead of their Mobile Documents path.
+- On iPhone and iPad, tapping or dragging to place the cursor no longer scrolls the text under your finger, so a second tap on the same line lands where you aim instead of jumping elsewhere ([#1036](https://github.com/h3pdesign/Neon-Vision-Editor/issues/1036), [#770](https://github.com/h3pdesign/Neon-Vision-Editor/issues/770)).
+- On macOS 14 Sonoma, the app no longer crashes as soon as it opens ([#1042](https://github.com/h3pdesign/Neon-Vision-Editor/issues/1042)).
+- MeierScript completion finds functions declared after a comment in a file with CR-only (classic Mac) line breaks, after a string line ending in a backslash, and after an escaped quote inside a `"""` string, so their calls complete with the right parameters.
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.2.5 (build 1162).
+
+## [v2.2.4] - 2026-11-14
+
+### Why Upgrade
+
+- On the Mac, JSON objects and arrays and XML elements can be folded, so large files read as an outline.
+- Large files stay responsive while you edit and scroll after the first change.
+- Find and Go to Line open the folds they land in, and copying across a fold includes the hidden lines.
+
+### Highlights
+
+- In the Mac version from GitHub, the run console shows the folder a script starts in.
+- On the Mac, Fold All and Unfold All work from the Editor menu, and a folded block opens with a click on its ⋯ marker.
+- On the Mac, JSON5 files with single-quoted strings and XML tags that span several lines fold correctly.
+
+### Added
+
+- On the Mac, JSON and XML files can fold their structure: click the triangle next to a line number, or use Editor › Fold (⌥⌘←), Unfold (⌥⌘→), Fold All (⌥⇧⌘←) and Unfold All (⌥⇧⌘→). A folded block keeps its first and closing lines visible with a ⋯ marker you can click to open it. Fold All folds everything below the top level, and opening a block shows its children still folded. Find, Go to Line and other jumps open the folds they land in, and copying a selection across a fold copies the hidden lines too.
+- In the Mac version from GitHub, the run console shows the folder a script starts in, so relative paths such as `data.csv` are easy to check. Scripts start in the folder of their file; a document that was never saved starts in the app's own folder. Run Scripts Help explains it.
+
+### Fixes
+
+- Editing a large file no longer makes later scrolling, clicking and typing slower: after the first edit, the editor found positions in the file by reading it from the start each time, and now starts from the nearest of evenly spaced markers instead.
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.2.4 (build 1156).
+
+## [v2.2.3] - 2026-11-13
+
+### Why Upgrade
+
+- MeierScript functions complete as calls with their parameters, such as print(string), with the first parameter selected.
+- An optional setting lets Return accept the selected suggestion from the completion list, as in Xcode.
+- On the Mac, pasting a long text shows it right away instead of an empty editor until you scroll.
+
+### Highlights
+
+- In the Mac version from GitHub, the run console's Output and Errors panes can be resized by dragging the divider between them.
+- Console output stays scrolled to the start of its lines after each run instead of jumping to the middle.
+- On the Mac, Text Replacements with punctuation shortcuts or several lines now appear in the word list.
+
+### Added
+
+- MeierScript completion inserts a function as a call with its required parameters, as Xcode does: `getCommands` completes to `getCommands()` and `print` to `print(string)` with the parameter selected, so typing replaces it. Functions declared in the script complete with their parameter names, and keywords such as `let` stay plain words.
+- Settings › Editor › Completion › Accept Suggestions with Return makes Return insert the selected suggestion from the list, as in Xcode. It is off by default, so Return still ends the line unless you chose a suggestion with the arrow keys.
+- In the Mac version from GitHub, the divider between the run console's Output and Errors panes can be dragged to resize them; a double-click splits them evenly again. The console keeps its height and split.
+
+### Fixes
+
+- In the Mac version from GitHub, the run console's Output and Errors panes stay scrolled to the start of their lines after each run instead of jumping to the middle of long lines.
+- On the Mac, pasting or dropping text longer than the window now shows the pasted lines at the caret right away instead of an empty editor until you scroll.
+- On the Mac, Text Replacement shortcuts that contain punctuation, such as “:beta:” or “=>”, now list their phrase like other shortcuts do (#994).
+- On the Mac, Text Replacements whose phrase spans several lines now appear in the completion list with a one-line preview, and accepting one inserts every line (#994).
+- A function signature inside a MeierScript comment no longer changes the parameters that completion inserts for that function.
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.2.3 (build 1154).
+
+## [v2.2.2] - 2026-11-13
+
+### Why Upgrade
+
+- MeierScript files get syntax highlighting and, on the Mac, suggestions for keywords, built-in functions and names.
+- In the Mac version from GitHub, a run console runs MeierScript, Python, JavaScript, Ruby, PHP, Lua, R, shell and Swift files.
+- On iPhone, a Hide Keyboard button above the keyboard closes it without scrolling the document.
+
+### Highlights
+
+- On iPhone and iPad, tapping a table of contents entry jumps to that heading, even far down a long document.
+- Code completion stays quiet inside comments in more languages and keeps suggestions such as #include or $variable.
+- On the Mac, text inside multi-line strings and MeierScript comments keeps its string or comment color.
+
+### Added
+
+- MeierScript support: `.meierscript` files get syntax highlighting and, on the Mac, suggestions for keywords, built-in functions and names from the document while you type.
+- In the Mac version downloaded from GitHub (not the Mac App Store version), a MeierScript console runs the script with the `meierscript` command-line tool from an installed SidUI Editor or SidUI Viewer and shows output and errors in separate panes. Run is ⌘R, Check Syntax is ⇧⌘R, and Auto-Check and opt-in Auto-Run react to each edit.
+- Help › MeierScript Help… and the ? button in the MeierScript console open a MeierScript section in the editor help.
+- In the Mac version downloaded from GitHub, the run console also runs Python, JavaScript (Node.js), Ruby, Perl, PHP, Lua, R, Bash, Zsh, Fish, PowerShell and Swift files with an interpreter installed on the Mac, such as from Homebrew or the Xcode Command Line Tools. ⌘R runs the script as it is in the editor and opens the console; ⇧⌘R and Auto-Check check the syntax where the language offers a check, and a click on the error jumps to its line. Python uses the interpreter set in Settings or a `.venv` next to the file. The console stays hidden for these languages until you run a script, and Help › Run Scripts Help… explains it.
+
+### Fixes
+
+- On the Mac, text inside multi-line `"""` strings in MeierScript, Swift, Kotlin, Python and TOML (and `'''` strings in Python and TOML) is colored as a string on every line, instead of picking up keyword and type colors from the second line on.
+- In MeierScript, keywords, numbers, `nil`, `true` and `false` inside comments and strings keep the comment or string color, and `/* … */` comments that span lines are colored on every line.
+- On iPhone, including iPhone Duo, a Hide Keyboard button sits above the keyboard, so you can close the keyboard and get back to the toolbar without scrolling the document. With the Keyboard Snippet Bar turned off, the button still appears on its own.
+- On iPhone and iPad, tapping a table of contents entry scrolls the editor to that heading, even far down a long document, and marks its line.
+- On the Mac, AI code completion no longer stops after a URL in JSON, CSS, INI, .env, Dockerfile, nginx, CSV and log files, after `${#name}` in shell scripts, or after an apostrophe or Rust lifetime in TeX, Typst and Rust code.
+- Code completion recognizes the comment syntax of SQL, Lua, Ada, Perl, R, Makefile, Dockerfile, INI, COBOL, GraphQL, XML and ExpressionEngine, so it stays quiet inside comments.
+- Code suggestions that use `#`, `$`, `@`, `\`, `^` or `~`, such as `#include`, `$variable`, `@Override` or `\section`, are no longer discarded.
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.2.2 (build 1151).
+
+## [v2.2.0] - 2026-11-09
+
+### Why Upgrade
+
+- On iPhone Duo, a preview next to the editor starts at the fold, so the document and preview each get one half.
+- The iPhone app updates Apple Watch only when your status changes, and network files aren't checked in the background.
+- API Route is available as an optional AI provider.
+
+### Highlights
+
+- On the Mac, a Text Replacement shortcut such as “omw” lists its phrase first, and Tab or Return replaces it.
+- With Reopen Last Session, Mac tabs come back in the order you left them.
+- The Neon Pulse inbox complication on Apple Watch updates as soon as you capture a note.
+
+### Fixes
+
+- On iPhone Duo, a Markdown, JSON, YAML, web, image or PDF preview next to the editor starts at the fold. Without a reported fold, the split stays as before.
+- API Route uses claude-haiku-4-5 by default, keeps its API key in the Keychain, and lets you set your own model id (#957).
+- On the Mac, typing a Text Replacement shortcut such as "omw" lists its phrase first in the word list. Tab, Right Arrow or Return replaces the shortcut with the phrase (#959).
+- With "Reopen Last Session", Mac tabs reopen in the order you left them instead of reversed (#940).
+- The Neon Pulse inbox complication on Apple Watch updates as soon as you capture a note, instead of up to 30 minutes later.
+- The iPhone app sends status to Apple Watch only when the document, unsaved changes, conflicts or last save change, not after every pause in typing, and Neon Pulse complications refresh only when their data changes.
+- Documents on network and SMB volumes are no longer checked every 3 seconds while the app is in the background. They are checked as soon as you return, and every 10 seconds in Low Power Mode.
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.2.0 (build 1143).
+
+## [v2.1.7] - 2026-11-07
+
+### Why Upgrade
+
+- On the Mac, words from the macOS dictionary and your Text Replacements appear in a list below the caret as you type.
+- Markdown previews and PDF exports show TeX formulas offline, using a bundled copy of KaTeX.
+- Typing in large documents on iPhone and iPad is faster, with far less delay per keystroke in files over 1 MB.
+- Quitting the Mac app with several tabs open no longer crashes.
+- Right Arrow accepts inline suggestions as the setting describes, and Tab also works with Caps Lock on.
+- Cheaper Inference is available as an optional AI provider.
+
+### Highlights
+
+- In the word list, Up and Down Arrow pick a word, Tab or Right Arrow accepts it, and Escape closes the list.
+- Clicking a word in the list inserts it, and Return accepts a word you picked with the arrow keys.
+- Cheaper Inference uses gpt-5.4-mini by default, keeps its API token in the Keychain, and lets you set your own model id.
+- Markdown previews and PDF exports render inline and display TeX formulas offline with bundled KaTeX. Formula underscores are preserved, and document JavaScript remains disabled (#942).
+
+### Fixes
+
+- Typing in large documents on iPhone and iPad is faster, with far less delay per keystroke in files over 1 MB.
+- "Suggest Words from System Dictionary" on the Mac shows a list of matching words below the caret while you type. Up and Down Arrow pick a word, and Tab or Right Arrow accepts it. Return accepts it once you have picked a word with the arrow keys. Clicking a word inserts it, and Escape closes the list. Right Arrow now accepts inline suggestions as the setting describes, and Tab also works with Caps Lock on (#926).
+- Quitting with several tabs open on the Mac no longer crashes when a tab's editor finishes opening while its window is closing (#875).
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.1.7 (build 1140).
+
+## [v2.1.6] - 2026-11-01
+
+### Why Upgrade
+
+- On smaller Mac screens, every Settings page fits above the Dock again, and taller pages scroll.
+- Typing and moving the caret on iPhone and iPad copies the document once per change instead of up to four times.
+- On iPhone Duo's unfolded display, the editor toolbar no longer covers the clock and status icons.
+
+### Highlights
+
+- Completion options have their own section in Mac Settings under Editor.
+- Notes in Mac Settings wrap onto more lines instead of being cut off.
+- Where iPhone Duo doesn't report the status bar's position, the editor toolbar moves to the bottom of the screen.
+
+### Fixes
+
+- On iPhone Duo's unfolded display, the editor toolbar no longer covers the vertical status bar. Where the system doesn't report the status bar's position on that edge, the toolbar returns to the bottom of the screen (#891).
+- Typing and moving the caret on iPhone and iPad copies the document once per change instead of up to four times, which keeps large files more responsive.
+- On smaller Mac screens, Settings no longer extends behind the Dock. A Settings page taller than the screen now scrolls, and Editor › Completion has its own section so Editor › Behavior fits again (#898).
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.1.6 (build 1138).
+
+## [v2.1.5] - 2026-10-26
+
+### Why Upgrade
+
+- Finish words on the Mac from the macOS dictionary and your Text Replacements by pressing Tab.
+- Quick Open, Go to Symbol, and the outline no longer rescan your project or document on every keystroke.
+- Compare two folders on iPhone and iPad, and open a changed file's diff in the editor.
+
+### Highlights
+
+- The Mac table of contents sidebar reopens the way you left it after quitting.
+- Settings on iPhone and iPad has a Close button, including on iPhone Duo's outer display.
+- On iPhone, the editor status stays above the keyboard shortcut bar again.
+
+### Fixes
+
+- Settings on iPhone and iPad has a Close button in its top-right corner. On iPhone Duo's outer display the sheet could not be closed (#867).
+- With Translucent Window turned on, the iPhone and iPad tab bar no longer turns into one solid grey bar; only the active tab is highlighted (#868).
+- On iPhone, the editor status (line, column) sits above the keyboard shortcut bar again instead of covering it while the software keyboard is open.
+- Quick Open stays responsive in large projects: deduplicating indexed files and ranking by recency no longer slow down with every file in the index.
+- Go to Symbol filters the symbols captured when it opens instead of rescanning the whole document on every keystroke.
+- The status bar's line and word counts are computed off the main thread, so pausing while typing in larger documents no longer stalls the editor.
+- Markdown preview and log summary reuse compiled regular expressions instead of recompiling them per code block, table row, or line.
+- Folder Compare works on iPhone and iPad: Browse opens the Files folder picker, and tapping a changed file shows its diff in the editor.
+- The Folder Compare clear-folder button has a VoiceOver label and tooltip.
+- The Mac toolbar symbols have more room between them.
+- The outline sidebar builds its table of contents on a background thread, so pausing while typing in larger code files no longer stalls the editor.
+- Quick Open loads recent files once when it opens instead of rereading them and resolving their bookmarks on every keystroke.
+- The Mac table of contents sidebar reopens in the state you left it after quitting, in every restored document tab, instead of always starting closed (#876).
+- New Mac setting, Suggest Words from System Dictionary: while typing plain text or Markdown, the editor suggests words from the macOS dictionary and your Text Replacements. Press Tab or Right Arrow to accept (#877).
+
+### Breaking changes
+
+- None.
+
+### Migration
+
+- No migration required. Existing documents, sessions, and preferences are preserved.
+
+### Maintenance
+
+- Development version 2.1.5 (build 1135).
+
 ## [v2.1.3] - 2026-10-25
 
 ### Why Upgrade

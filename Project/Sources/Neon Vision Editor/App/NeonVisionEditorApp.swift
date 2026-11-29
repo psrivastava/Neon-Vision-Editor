@@ -605,6 +605,7 @@ struct NeonVisionEditorApp: App {
             "SettingsCompletionEnabled": false,
             "SettingsCompletionFromDocument": false,
             "SettingsCompletionFromSyntax": false,
+            "SettingsSystemWordCompletionEnabled": false,
             "SettingsReopenLastSession": true,
             "SettingsOpenWithBlankDocument": false,
             "SettingsShareImportsAutoOpen": true,
@@ -986,6 +987,10 @@ struct NeonVisionEditorApp: App {
 #if os(iOS)
                 .onAppear { NeonPulsePhoneBridge.shared.start(viewModel: viewModel) }
                 .onChange(of: viewModel.tabPersistenceObservationToken) { _, _ in
+                    NeonPulsePhoneBridge.shared.publishStatus()
+                }
+                // A conflict can appear or clear without a tab mutation.
+                .onChange(of: viewModel.pendingExternalFileConflict != nil) { _, _ in
                     NeonPulsePhoneBridge.shared.publishStatus()
                 }
 #endif

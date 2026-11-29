@@ -179,6 +179,92 @@ extension ContentView {
         }
     }
 
+    /// Shows an offline word completion for prose documents, drawn from the
+    /// user's Text Replacements and the macOS spelling dictionary. Returns
+    /// whether a suggestion was shown, so the model request can be skipped.
+    @MainActor
+    func performSystemWordCompletion(tabID: UUID, caretLocation: Int, context: String, nextCharacter: String) -> Bool {
+        // Editing inside a word must not suggest a suffix that duplicates
+        // the text after the caret.
+        guard !SystemWordCompletion.continuesWord(nextCharacter),
+              !effectiveLargeFileModeEnabled,
+              CompletionHeuristics.usesNaturalLanguageCompletion(for: currentLanguage),
+              viewModel.selectedTab?.id == tabID else { return false }
+        let source = context as NSString
+        let prefix = CompletionHeuristics.tokenContext(in: source, caretLocation: source.length).prefix
+        // A typed Text Replacement shortcut lists its phrases first (#959).
+        // Shortcuts may contain punctuation, such as ";sig" (#994).
+        let match = SystemWordCompletion.replacementMatch(beforeCaret: context)
+        let replacements = match?.phrases ?? []
+        let shortcut = match?.shortcut ?? prefix
+        // Dictionary suffixes extend the word before the caret, so they are
+        // listed only when the shortcut is that word.
+        let suffixes = shortcut != prefix ? [] : SystemWordCompletion.suffixes(forWordPrefix: prefix)
+            .filter { suffix in
+                !replacements.contains { $0.caseInsensitiveCompare(prefix + suffix) == .orderedSame }
+            }
+            .prefix(max(0, SystemWordCompletion.maximumSuggestionCount - replacements.count))
+            .map { $0 }
+        guard let first = replacements.first ?? suffixes.first else { return false }
+        NotificationCenter.default.post(
+            name: .showVirtualEditorInlineSuggestion,
+            object: nil,
+            userInfo: [
+                EditorCommandUserInfo.documentID: tabID.uuidString,
+                EditorCommandUserInfo.completionCaretOffset: caretLocation,
+                EditorCommandUserInfo.replacementText: first,
+                // The editor lists every match below the caret (#926).
+                EditorCommandUserInfo.completionCandidates: suffixes,
+                EditorCommandUserInfo.completionPrefixReplacements: replacements,
+                EditorCommandUserInfo.completionWordPrefix: shortcut
+            ]
+        )
+        return true
+    }
+
+    /// Lists MeierScript keywords, built-ins and nearby identifiers below the
+    /// caret. Offline and cheap, so it runs before any model request.
+    @MainActor
+    func performVocabularyCompletion(tabID: UUID, caretLocation: Int, context: String, nextCharacter: String) -> Bool {
+        guard !SystemWordCompletion.continuesWord(nextCharacter),
+              !effectiveLargeFileModeEnabled,
+              CompletionHeuristics.usesLocalVocabularyCompletion(for: currentLanguage),
+              viewModel.selectedTab?.id == tabID else { return false }
+        let document = viewModel.selectedTab?.document
+        let source = CompletionHeuristics.vocabularyCompletionSource(
+            context: context,
+            caretLocation: caretLocation,
+            documentText: { range in
+                guard let document, NSMaxRange(range) <= document.utf16Length else { return nil }
+                return try? document.text(inUTF16Range: range)
+            }
+        ) as NSString
+        // A call that already has its parentheses completes the name only.
+        let insertsCallTemplates = nextCharacter != "("
+        let match = CompletionHeuristics.vocabularySuffixes(
+            in: source,
+            caretLocation: source.length,
+            language: currentLanguage,
+            limit: SystemWordCompletion.maximumSuggestionCount,
+            insertsCallTemplates: insertsCallTemplates
+        )
+        guard let first = match.suffixes.first else { return false }
+        NotificationCenter.default.post(
+            name: .showVirtualEditorInlineSuggestion,
+            object: nil,
+            userInfo: [
+                EditorCommandUserInfo.documentID: tabID.uuidString,
+                EditorCommandUserInfo.completionCaretOffset: caretLocation,
+                EditorCommandUserInfo.replacementText: first,
+                EditorCommandUserInfo.completionCandidates: match.suffixes,
+                EditorCommandUserInfo.completionPrefixReplacements: [String](),
+                EditorCommandUserInfo.completionWordPrefix: match.prefix,
+                EditorCommandUserInfo.completionSelectsCallArgument: insertsCallTemplates
+            ]
+        )
+        return true
+    }
+
     // MARK: - Completion Context and Cache
 
     func completionContextPrefix(in nsDoc: NSString, caretLocation: Int, maxUTF16: Int = 1200, maxLines: Int = 16) -> String {
@@ -347,6 +433,8 @@ extension ContentView {
         let resolvedGeminiToken = geminiAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SecureTokenStore.token(for: .gemini) : geminiAPIToken
         let resolvedAnthropicToken = anthropicAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SecureTokenStore.token(for: .anthropic) : anthropicAPIToken
         let resolvedOpenCodeGoToken = openCodeGoAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SecureTokenStore.token(for: .openCodeGo) : openCodeGoAPIToken
+        let resolvedCheaperInferenceToken = cheaperInferenceAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? SecureTokenStore.token(for: .cheaperInference) : cheaperInferenceAPIToken
+        let resolvedAPIRouteToken = SecureTokenStore.token(for: .apiRoute)
         let resolvedCustomProviderToken = SecureTokenStore.token(for: .customProvider)
         let client = AIClientFactory.makeClient(
             for: selectedModel,
@@ -356,6 +444,10 @@ extension ContentView {
             anthropicKeyProvider: { resolvedAnthropicToken },
             openCodeGoKeyProvider: { resolvedOpenCodeGoToken },
             openCodeGoModelProvider: { openCodeGoModelID },
+            cheaperInferenceKeyProvider: { resolvedCheaperInferenceToken },
+            cheaperInferenceModelProvider: { cheaperInferenceModelID },
+            apiRouteKeyProvider: { resolvedAPIRouteToken },
+            apiRouteModelProvider: { apiRouteModelID },
             customKeyProvider: { resolvedCustomProviderToken },
             customBaseURLProvider: { UserDefaults.standard.string(forKey: CustomProviderConfig.baseURLDefaultsKey) },
             customModelProvider: { UserDefaults.standard.string(forKey: CustomProviderConfig.modelDefaultsKey) }
@@ -382,6 +474,12 @@ extension ContentView {
         case .openCodeGo:
             providerLabel = "OpenCode Go"
             isUsingConfiguredProvider = !resolvedOpenCodeGoToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .cheaperInference:
+            providerLabel = "Cheaper Inference"
+            isUsingConfiguredProvider = !resolvedCheaperInferenceToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .apiRoute:
+            providerLabel = "API Route"
+            isUsingConfiguredProvider = !resolvedAPIRouteToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .customProvider:
             providerLabel = "Custom Provider"
             let baseURL = (UserDefaults.standard.string(forKey: CustomProviderConfig.baseURLDefaultsKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

@@ -124,6 +124,19 @@ final class ContentViewLayoutTests: XCTestCase {
         }
     }
 
+    func testPhoneStatusClearsTheKeyboardShortcutBarOnlyWhileItIsShown() {
+        // iPhone draws the shortcut bar inside the editor above the keyboard.
+        XCTAssertEqual(IOSFloatingStatusPolicy.bottomInset(
+            isPhone: true, keyboardVisible: true, accessoryBarShown: true, accessoryBarHeight: 46), 46)
+        XCTAssertEqual(IOSFloatingStatusPolicy.bottomInset(
+            isPhone: true, keyboardVisible: true, accessoryBarShown: false, accessoryBarHeight: 46), 0)
+        XCTAssertEqual(IOSFloatingStatusPolicy.bottomInset(
+            isPhone: true, keyboardVisible: false, accessoryBarShown: true, accessoryBarHeight: 46), 0)
+        // iPad uses the keyboard's input accessory, already inside the keyboard safe area.
+        XCTAssertEqual(IOSFloatingStatusPolicy.bottomInset(
+            isPhone: false, keyboardVisible: true, accessoryBarShown: true, accessoryBarHeight: 46), 0)
+    }
+
     @MainActor
     func testKeyboardChromeDoesNotAddAccessoryHeightTwice() async {
         let frames = await bottomChromeFrames(toolbarHeight: nil)
@@ -346,11 +359,36 @@ final class ContentViewLayoutTests: XCTestCase {
             containerSize: CGSize(width: 800, height: 600),
             safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 20),
             occlusions: [
+                CGRect(x: 790, y: 0, width: 30, height: 40),
                 CGRect(x: 790, y: 500, width: 30, height: 30),
                 CGRect(x: 100, y: 0, width: 40, height: 400)
             ]
         ))
-        XCTAssertEqual(column, CGRect(x: 760, y: 0, width: 60, height: 492))
+        XCTAssertEqual(column, CGRect(x: 760, y: 48, width: 60, height: 444))
+    }
+
+    // Issue #891: on iPhone Duo's unfolded display the toolbar column started
+    // at the top and covered the vertical status bar.
+    func testVerticalToolbarFallsBackWhenStatusBarRegionIsUnknown() {
+        XCTAssertNil(IOSVerticalToolbarPolicy.columnFrame(
+            edge: .trailing,
+            containerSize: CGSize(width: 951, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 0),
+            occlusions: [CGRect(x: 100, y: 0, width: 40, height: 40)]
+        ))
+        XCTAssertNil(IOSVerticalToolbarPolicy.columnFrame(
+            edge: .trailing,
+            containerSize: duoOuterSize,
+            safeAreaInsets: duoOuterInsets,
+            occlusions: [CGRect(x: 382, y: 560, width: 84, height: 40)]
+        ))
+        // A camera cutout alone does not say where the status bar ends.
+        XCTAssertNil(IOSVerticalToolbarPolicy.columnFrame(
+            edge: .trailing,
+            containerSize: duoOuterSize,
+            safeAreaInsets: duoOuterInsets,
+            occlusions: [CGRect(x: 399.67, y: 29.33, width: 37, height: 37)]
+        ))
     }
 
     func testVerticalToolbarFallsBackWhenColumnIsTooShort() {
@@ -366,6 +404,68 @@ final class ContentViewLayoutTests: XCTestCase {
             safeAreaInsets: duoOuterInsets,
             occlusions: []
         ))
+    }
+
+    func testHingeSplitStartsTrailingPaneAtTheFold() throws {
+        let width = try XCTUnwrap(IOSHingeSplitPolicy.trailingPaneWidth(
+            containerSize: CGSize(width: 900, height: 700),
+            divisions: [CGRect(x: 440, y: 0, width: 20, height: 700)],
+            trailingInset: 4
+        ))
+        XCTAssertEqual(width, 436)
+    }
+
+    func testHingeSplitAcceptsZeroWidthCrease() {
+        XCTAssertEqual(
+            IOSHingeSplitPolicy.trailingPaneWidth(
+                containerSize: CGSize(width: 900, height: 700),
+                divisions: [CGRect(x: 450, y: 0, width: 0, height: 700)],
+                trailingInset: 4
+            ),
+            446
+        )
+    }
+
+    func testHingeSplitIgnoresMissingHorizontalOrOutsideDivisions() {
+        let size = CGSize(width: 900, height: 700)
+        XCTAssertNil(IOSHingeSplitPolicy.trailingPaneWidth(containerSize: size, divisions: [], trailingInset: 4))
+        XCTAssertNil(IOSHingeSplitPolicy.trailingPaneWidth(
+            containerSize: size,
+            divisions: [CGRect(x: 0, y: 340, width: 900, height: 20)],
+            trailingInset: 4
+        ), "A horizontal fold cannot divide side-by-side panes")
+        XCTAssertNil(IOSHingeSplitPolicy.trailingPaneWidth(
+            containerSize: size,
+            divisions: [CGRect(x: 920, y: 0, width: 20, height: 700)],
+            trailingInset: 4
+        ), "A fold outside this container does not apply")
+        XCTAssertNil(IOSHingeSplitPolicy.trailingPaneWidth(
+            containerSize: .zero,
+            divisions: [CGRect(x: 440, y: 0, width: 20, height: 700)],
+            trailingInset: 4
+        ))
+    }
+
+    func testHingeSplitKeepsRegularSplitWhenASideWouldBeTooNarrow() {
+        let size = CGSize(width: 900, height: 700)
+        XCTAssertNil(IOSHingeSplitPolicy.trailingPaneWidth(
+            containerSize: size,
+            divisions: [CGRect(x: 200, y: 0, width: 20, height: 700)],
+            trailingInset: 4
+        ), "Editor side narrower than the minimum")
+        XCTAssertNil(IOSHingeSplitPolicy.trailingPaneWidth(
+            containerSize: size,
+            divisions: [CGRect(x: 640, y: 0, width: 20, height: 700)],
+            trailingInset: 4
+        ), "Preview side narrower than the minimum")
+        XCTAssertNil(IOSHingeSplitPolicy.trailingPaneWidth(
+            containerSize: CGSize(width: 1_400, height: 700),
+            divisions: [
+                CGRect(x: 460, y: 0, width: 10, height: 700),
+                CGRect(x: 930, y: 0, width: 10, height: 700)
+            ],
+            trailingInset: 4
+        ), "Several folds have no single split position")
     }
 
     func testSecondaryPaneWidthScalesAndRemainsBounded() {

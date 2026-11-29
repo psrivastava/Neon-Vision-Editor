@@ -5,6 +5,272 @@ import SwiftUI
 
 @MainActor
 final class MobileEditorInteractionTests: XCTestCase {
+    func testSystemFontPickerReportsThePostScriptNameOfTheChosenFace() {
+        XCTAssertEqual(SystemEditorFontPicker.postScriptName(for: UIFontDescriptor(name: "Menlo-Bold", size: 0)), "Menlo-Bold")
+        let family = UIFontDescriptor(fontAttributes: [.family: "Courier New"])
+        XCTAssertEqual(SystemEditorFontPicker.postScriptName(for: family), "CourierNewPSMT")
+        XCTAssertNil(SystemEditorFontPicker.postScriptName(for: nil))
+
+        var picked: [String] = []
+        var cancelled = 0
+        let coordinator = SystemEditorFontPicker.Coordinator(
+            onPick: { picked.append($0) },
+            onCancel: { cancelled += 1 }
+        )
+        let picker = UIFontPickerViewController(configuration: UIFontPickerViewController.Configuration())
+        picker.selectedFontDescriptor = UIFontDescriptor(name: "Menlo-Italic", size: 0)
+        coordinator.fontPickerViewControllerDidPickFont(picker)
+        coordinator.fontPickerViewControllerDidCancel(picker)
+        XCTAssertEqual(picked, ["Menlo-Italic"])
+        XCTAssertEqual(cancelled, 1)
+        // A picked font resolves to the same face the editor loads by name.
+        XCTAssertEqual(UIFont(name: picked[0], size: 14)?.fontName, "Menlo-Italic")
+    }
+
+    func testNativeTextSnapshotFollowsEveryKindOfBufferEdit() {
+        let editor = EditorInputTextView(frame: .zero, textContainer: nil)
+        XCTAssertEqual(editor.nativeTextSnapshot, "")
+
+        editor.text = "let café = \"☕️\"\n"
+        XCTAssertEqual(editor.nativeTextSnapshot, editor.text)
+
+        editor.textStorage.replaceCharacters(in: NSRange(location: 0, length: 3), with: "var")
+        XCTAssertEqual(editor.nativeTextSnapshot, "var café = \"☕️\"\n")
+
+        editor.selectedRange = NSRange(location: 0, length: 0)
+        editor.insertText("// ")
+        XCTAssertEqual(editor.nativeTextSnapshot, "// var café = \"☕️\"\n")
+
+        editor.text = ""
+        XCTAssertEqual(editor.nativeTextSnapshot, "")
+    }
+
+    func testJSONFoldingHidesLinesWithoutChangingText() {
+        let json = """
+        {
+          "name": "demo",
+          "items": [
+            1,
+            2,
+            3
+          ],
+          "meta": {
+            "a": true
+          }
+        }
+        """
+        withEditor(json, language: "json") { container in
+            let view = container.textView
+            let folding = view.structureFolding
+            XCTAssertTrue(folding.isAvailable)
+            @MainActor func lineStart(_ line: Int) -> Int {
+                let text = view.textStorage.string as NSString
+                var start = 0
+                for _ in 0..<line { start = NSMaxRange(text.lineRange(for: NSRange(location: start, length: 0))) }
+                return start
+            }
+            @MainActor func lineRect(_ line: Int) -> CGRect {
+                let start = folding.visibleCharacterIndex(for: lineStart(line))
+                view.layoutManager.ensureLayout(for: view.textContainer)
+                let glyph = view.layoutManager.glyphIndexForCharacter(at: start)
+                return view.layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            }
+            @MainActor func snapshot(_ name: String) {
+                container.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+                let image = UIGraphicsImageRenderer(bounds: container.bounds).image { _ in
+                    container.drawHierarchy(in: container.bounds, afterScreenUpdates: true)
+                }
+                try? image.pngData()?.write(to: URL(fileURLWithPath: "/tmp/nve-fold-\(name).png"))
+                let attachment = XCTAttachment(image: image)
+                attachment.name = name
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+            view.textStorage.addAttribute(.foregroundColor, value: UIColor.black,
+                                          range: NSRange(location: 0, length: view.textStorage.length))
+            let lineHeight = lineRect(1).height
+            let unfoldedClosingY = lineRect(6).minY
+            snapshot("unfolded")
+
+            XCTAssertEqual(folding.controlState(lineStart: lineStart(2), nextLineStart: lineStart(3)), .foldable)
+            XCTAssertTrue(folding.foldAll())
+            snapshot("folded")
+            XCTAssertEqual(view.textStorage.string, json, "Folding must not change the document")
+            XCTAssertEqual(folding.model.visibleFolds.count, 2)
+            XCTAssertEqual(folding.controlState(lineStart: lineStart(2), nextLineStart: lineStart(3)), .folded)
+            XCTAssertEqual(lineRect(6).minY, lineRect(2).maxY, accuracy: 0.5, "The closing line follows its header")
+            XCTAssertEqual(unfoldedClosingY - lineRect(6).minY, lineHeight * 3, accuracy: 1)
+            XCTAssertEqual(lineRect(9).minY, lineRect(7).maxY, accuracy: 0.5)
+
+            // A caret that steps into folded text moves on in its direction:
+            // down onto the closing line, back up onto the header.
+            view.selectedRange = NSRange(location: lineStart(1), length: 0)
+            folding.selectionDidChange()
+            view.selectedRange = NSRange(location: lineStart(4), length: 0)
+            folding.selectionDidChange()
+            XCTAssertEqual(view.selectedRange.location, lineStart(6))
+            view.selectedRange = NSRange(location: lineStart(6) - 1, length: 0)
+            folding.selectionDidChange()
+            XCTAssertEqual(view.selectedRange.location, lineStart(3) - 1)
+
+            // An edit before a fold moves it; an edit inside a fold opens it.
+            view.textStorage.replaceCharacters(in: NSRange(location: 1, length: 0), with: " ")
+            XCTAssertEqual(folding.model.visibleFolds.count, 2)
+            XCTAssertEqual(folding.controlState(lineStart: lineStart(2), nextLineStart: lineStart(3)), .folded)
+            view.textStorage.replaceCharacters(in: NSRange(location: lineStart(8) + 2, length: 0), with: " ")
+            XCTAssertEqual(folding.model.visibleFolds.count, 1)
+
+            // Jumps open the fold they land in; the gutter toggles the rest.
+            view.scrollRangeToVisible(NSRange(location: lineStart(4), length: 1))
+            XCTAssertTrue(folding.model.isEmpty)
+            XCTAssertTrue(folding.toggleFold(lineStart: lineStart(7)))
+            XCTAssertEqual(folding.controlState(lineStart: lineStart(7), nextLineStart: lineStart(8)), .folded)
+            XCTAssertTrue(folding.toggleFold(lineStart: lineStart(7)))
+            XCTAssertTrue(folding.model.isEmpty)
+            XCTAssertEqual(lineRect(6).minY, unfoldedClosingY, accuracy: 0.5)
+        }
+    }
+
+    func testPlainTextHasNoFoldControls() {
+        withEditor("{\n  \"a\": 1\n}\n") { container in
+            XCTAssertFalse(container.textView.structureFolding.isAvailable)
+            XCTAssertFalse(container.textView.structureFolding.foldAll())
+            XCTAssertEqual(container.textView.accessibilityCustomActions?.map(\.name), ["Select Line"])
+        }
+    }
+
+    func testFoldsSurviveLineShiftsAndRevealCoversSpannedFolds() {
+        let json = "{\n  \"items\": [\n    1,\n    2\n  ],\n  \"meta\": {\n    \"a\": true,\n    \"b\": false\n  }\n}\n"
+        withEditor(json, language: "json") { container in
+            let view = container.textView
+            let folding = view.structureFolding
+            @MainActor func lineStart(_ line: Int) -> Int {
+                let text = view.textStorage.string as NSString
+                var start = 0
+                for _ in 0..<line { start = NSMaxRange(text.lineRange(for: NSRange(location: start, length: 0))) }
+                return start
+            }
+            XCTAssertTrue(folding.toggleFold(lineStart: lineStart(5)))
+            // Four new lines move "items" to line 5, the old line of the "meta" fold.
+            view.selectedRange = NSRange(location: lineStart(1), length: 0)
+            view.insertText("\n\n\n\n")
+            XCTAssertEqual(folding.model.folds.count, 1)
+            XCTAssertTrue(folding.toggleFold(lineStart: lineStart(5)))
+            XCTAssertEqual(folding.model.folds.count, 2)
+
+            // A range that spans folds opens them even when both ends are visible.
+            folding.reveal(NSRange(location: lineStart(5), length: lineStart(13) - lineStart(5)))
+            XCTAssertTrue(folding.model.isEmpty)
+
+            // Fold from the closing line folds that structure, as on the Mac.
+            view.selectedRange = NSRange(location: lineStart(8) + 2, length: 0)
+            XCTAssertTrue(folding.foldAtCaret())
+            XCTAssertEqual(folding.model.folds.map(\.hiddenStartUTF16), [lineStart(6)])
+
+            // VoiceOver gets the same commands, with Unfold on a folded header.
+            let fold = NSLocalizedString("Fold", comment: "Editor fold command")
+            let unfold = NSLocalizedString("Unfold", comment: "Editor unfold command")
+            let foldAll = NSLocalizedString("Fold All", comment: "Editor fold all command")
+            let unfoldAll = NSLocalizedString("Unfold All", comment: "Editor unfold all command")
+            view.selectedRange = NSRange(location: lineStart(5), length: 0)
+            XCTAssertEqual(view.accessibilityCustomActions?.map(\.name), ["Select Line", unfold, foldAll, unfoldAll])
+            XCTAssertTrue(view.accessibilityCustomActions?[1].actionHandler?(view.accessibilityCustomActions![1]) ?? false)
+            XCTAssertTrue(folding.model.isEmpty)
+            XCTAssertEqual(view.accessibilityCustomActions?.map(\.name), ["Select Line", fold, foldAll])
+            // After the closing brace no structure holds the caret, so Fold is not offered.
+            view.selectedRange = NSRange(location: view.textStorage.length, length: 0)
+            XCTAssertEqual(view.accessibilityCustomActions?.map(\.name), ["Select Line", foldAll])
+        }
+    }
+
+    func testTouchPlacedCaretIsNotTreatedAsKeyboardNavigation() {
+        XCTAssertTrue(EditorTouchSelectionPolicy.isTouchDriven(
+            activeTouchCount: 1, secondsSinceLastTouchEnded: .infinity, isTracking: false, hasActiveGesture: false))
+        XCTAssertTrue(EditorTouchSelectionPolicy.isTouchDriven(
+            activeTouchCount: 0, secondsSinceLastTouchEnded: 0.05, isTracking: false, hasActiveGesture: false))
+        XCTAssertTrue(EditorTouchSelectionPolicy.isTouchDriven(
+            activeTouchCount: 0, secondsSinceLastTouchEnded: .infinity, isTracking: false, hasActiveGesture: true))
+        XCTAssertFalse(EditorTouchSelectionPolicy.isTouchDriven(
+            activeTouchCount: 0, secondsSinceLastTouchEnded: 2, isTracking: false, hasActiveGesture: false))
+
+        let editor = EditorInputTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 200), textContainer: nil)
+        XCTAssertFalse(editor.isSelectionDrivenByTouch)
+        editor.touchesCancelled([], with: nil)
+        XCTAssertTrue(editor.isSelectionDrivenByTouch, "A touch that just ended still owns the caret move")
+        editor.pressesBegan([], with: nil)
+        XCTAssertFalse(editor.isSelectionDrivenByTouch, "A key press hands caret moves back to keyboard reveal")
+    }
+
+    func testNativeTextSnapshotIgnoresAttributeOnlyEdits() {
+        let editor = EditorInputTextView(frame: .zero, textContainer: nil)
+        editor.text = "highlight me"
+        let revision = editor.textContentRevision
+
+        editor.textStorage.addAttribute(.foregroundColor, value: UIColor.red, range: NSRange(location: 0, length: 9))
+        XCTAssertEqual(editor.textContentRevision, revision)
+
+        editor.textStorage.replaceCharacters(in: NSRange(location: 0, length: 1), with: "H")
+        XCTAssertNotEqual(editor.textContentRevision, revision)
+    }
+
+    func testNativeTextSnapshotKeepsCanonicalEquivalence() {
+        let editor = EditorInputTextView(frame: .zero, textContainer: nil)
+        editor.text = "cafe\u{301}"
+        // The whole-document guard must still treat NFC and NFD text as equal,
+        // so a length difference alone never triggers a reinstall.
+        XCTAssertTrue(editor.nativeTextSnapshot == "caf\u{E9}")
+        XCTAssertNotEqual((editor.nativeTextSnapshot as NSString).length, ("caf\u{E9}" as NSString).length)
+    }
+
+    func testMobileSafetyWrapCacheSeparatesCanonicallyEquivalentText() {
+        let limit = EditorRuntimeLimits.mobileSafetyWrapLineUTF16Length
+        let padding = String(repeating: "let value = 1\n", count: EditorRuntimeLimits.generatedChunkInstallUTF16Length / 14 + 1)
+        // One long line whose precomposed form is under the limit and whose
+        // decomposed form is over it, although Swift treats the two as equal.
+        let characterCount = limit * 2 / 3
+        let precomposed = padding + String(repeating: "\u{E9}", count: characterCount)
+        let decomposed = padding + String(repeating: "e\u{301}", count: characterCount)
+        XCTAssertTrue(precomposed == decomposed)
+
+        for text in [precomposed, decomposed, precomposed] {
+            XCTAssertEqual(
+                MobileDocumentScanCache.shouldUseMobileSafetyWrap(text: text),
+                shouldUseMobileSafetyWrap(text: text as NSString, requestedWrap: false)
+            )
+        }
+        XCTAssertFalse(shouldUseMobileSafetyWrap(text: precomposed as NSString, requestedWrap: false))
+        XCTAssertTrue(shouldUseMobileSafetyWrap(text: decomposed as NSString, requestedWrap: false))
+    }
+
+    func testMobileDocumentScanCacheMatchesDirectScans() {
+        let lineLength = EditorRuntimeLimits.mobileSafetyWrapLineUTF16Length
+        let padding = String(repeating: "let value = 1\n", count: EditorRuntimeLimits.generatedChunkInstallUTF16Length / 14 + 1)
+        let ordinary = padding
+        let longLine = padding + String(repeating: "x", count: lineLength)
+
+        for text in [ordinary, longLine, ordinary, "short"] {
+            XCTAssertEqual(
+                MobileDocumentScanCache.shouldUseMobileSafetyWrap(text: text),
+                shouldUseMobileSafetyWrap(text: text as NSString, requestedWrap: false)
+            )
+        }
+
+        let threshold = EditorRuntimeLimits.generatedFileAutoDetectionUTF16Threshold
+        let plain = String(repeating: "a line of code\n", count: threshold / 15 + 1)
+        let generated = "// @generated\n" + plain
+        let tailEdit = plain + "// @generated\n"
+        let minified = String(repeating: "x", count: threshold)
+        for text in [plain, tailEdit, generated, plain, minified, "// @generated"] {
+            XCTAssertEqual(
+                MobileDocumentScanCache.isLikelyGeneratedOrMinified(text: text as NSString),
+                isLikelyGeneratedOrMinifiedSyntaxText(text as NSString),
+                "Mismatch for text starting with \(text.prefix(16))"
+            )
+        }
+    }
+
     func testLargeSyntaxScrollPolicy() {
         let defaults = UserDefaults.standard
         let syntaxKey = "SettingsLargeFileSyntaxHighlighting"
@@ -352,6 +618,44 @@ final class MobileEditorInteractionTests: XCTestCase {
         probe.stop()
         XCTAssertGreaterThanOrEqual(probe.longestGap, 0.03)
         XCTAssertGreaterThanOrEqual(probe.elapsed, probe.longestGap)
+    }
+
+    private func hideKeyboardButton(in view: UIView) -> UIButton? {
+        if let button = view as? UIButton, button.accessibilityIdentifier == "keyboard-hide" {
+            return button
+        }
+        return view.subviews.lazy.compactMap { self.hideKeyboardButton(in: $0) }.first
+    }
+
+    private func buttonIdentifiers(in view: UIView) -> [String] {
+        ((view as? UIButton)?.accessibilityIdentifier.map { [$0] } ?? []) +
+            view.subviews.flatMap { buttonIdentifiers(in: $0) }
+    }
+
+    func testPhoneKeyboardBarOffersHideKeyboard() {
+        let editor = EditorInputTextView(frame: .zero, textContainer: nil)
+        let overlayButton = hideKeyboardButton(in: editor.makeKeyboardAccessoryView(isEditorOverlay: true))
+        XCTAssertNotNil(overlayButton)
+        XCTAssertEqual(
+            overlayButton?.accessibilityLabel,
+            NSLocalizedString("Hide Keyboard", comment: "Keyboard accessory button that dismisses the software keyboard")
+        )
+        // iPad's input accessory keeps the system keyboard's own dismiss key.
+        XCTAssertNil(hideKeyboardButton(in: editor.makeKeyboardAccessoryView(isEditorOverlay: false)))
+    }
+
+    func testHideKeyboardButtonResignsTheEditor() throws {
+        try XCTSkipIf(UIDevice.current.userInterfaceIdiom != .phone, "iPad intentionally uses the native input accessory, not the phone overlay")
+        withEditor("Short note", showKeyboardAccessoryBar: true, softwareKeyboardVisible: true) { container in
+            let view = container.textView
+            XCTAssertTrue(view.becomeFirstResponder())
+            guard let overlay = container.keyboardAccessoryOverlay, let button = hideKeyboardButton(in: overlay) else {
+                return XCTFail("Missing Hide Keyboard button in the editor keyboard overlay")
+            }
+            button.sendActions(for: .touchUpInside)
+            XCTAssertFalse(view.isFirstResponder)
+            XCTAssertTrue(overlay.isHidden)
+        }
     }
 
     func testFocusedEditorExposesConfiguredAppShortcuts() {
@@ -990,6 +1294,45 @@ final class MobileEditorInteractionTests: XCTestCase {
         }
     }
 
+    func testTableOfContentsJumpCentersAndMarksDistantLineWithoutFocus() {
+        var text = ""
+        for section in 1...40 {
+            text += "## Heading \(section)\n\n"
+            text += String(repeating: "Body line for section \(section).\n", count: 12) + "\n"
+        }
+        let targetLine = 436 // "## Heading 30"
+        withEditor(text) { container in
+            let view = container.textView
+            container.layoutIfNeeded()
+            NotificationCenter.default.post(
+                name: .moveCursorToLine,
+                object: targetLine,
+                userInfo: [EditorCommandUserInfo.focusEditor: false]
+            )
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+            let nsText = view.text as NSString
+            var location = 0
+            for _ in 1..<targetLine {
+                location = NSMaxRange(nsText.lineRange(for: NSRange(location: location, length: 0)))
+            }
+            XCTAssertTrue(nsText.substring(from: location).hasPrefix("## Heading 30\n"))
+            XCTAssertEqual(view.selectedRange, NSRange(location: location, length: 0))
+            XCTAssertFalse(view.isFirstResponder)
+            XCTAssertEqual(view.navigationHighlightLocation, location)
+
+            view.layoutManager.ensureLayout(for: view.textContainer)
+            let glyph = view.layoutManager.glyphIndexForCharacter(at: location)
+            let lineRect = view.layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let lineMidY = lineRect.midY + view.textContainerInset.top
+            XCTAssertGreaterThan(lineMidY, view.contentOffset.y)
+            XCTAssertLessThan(lineMidY, view.contentOffset.y + view.bounds.height)
+
+            view.selectedRange = NSRange(location: location, length: 5)
+            XCTAssertNil(view.navigationHighlightLocation)
+        }
+    }
+
     func testNoWrapTypingDoesNotJumpViewportWhenCapacityGrows() {
         withEditor(String(repeating: "W", count: 5_000)) { container in
             let view = container.textView
@@ -1172,7 +1515,9 @@ final class MobileEditorInteractionTests: XCTestCase {
             assertAccessoryBackground(container, matches: editorBackground)
 
             view.setBracketAccessoryVisible(false)
-            XCTAssertTrue(container.keyboardAccessoryOverlay?.isHidden ?? true)
+            // With the snippet bar off, the overlay keeps only Hide Keyboard.
+            XCTAssertFalse(container.keyboardAccessoryOverlay?.isHidden ?? true)
+            XCTAssertEqual(container.keyboardAccessoryOverlay.map { buttonIdentifiers(in: $0) }, ["keyboard-hide"])
             view.setBracketAccessoryVisible(true)
             assertAccessoryBackground(container, matches: editorBackground)
             container.setSoftwareKeyboardVisible(false)

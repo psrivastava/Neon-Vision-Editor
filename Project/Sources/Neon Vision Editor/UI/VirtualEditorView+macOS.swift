@@ -691,6 +691,65 @@ enum VirtualEditorKeyRouting {
     }
 }
 
+/// Word list for system dictionary completion (#926), drawn above the
+/// editor's scroll view so it is never clipped by a short document.
+@MainActor
+final class VirtualEditorCompletionListView: NSView {
+    static let inset: CGFloat = 4
+    var onSelect: ((Int) -> Void)?
+    private var words: [String] = []
+    private var selection = 0
+    private var rowHeight: CGFloat = 18
+    private var font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func update(words: [String], selection: Int, rowHeight: CGFloat, font: NSFont, appearance: NSAppearance?) {
+        self.words = words
+        self.selection = selection
+        self.rowHeight = rowHeight
+        self.font = font
+        self.appearance = appearance
+        needsDisplay = true
+    }
+
+    private func rowRect(_ index: Int) -> NSRect {
+        NSRect(x: Self.inset, y: Self.inset + CGFloat(index) * rowHeight,
+               width: bounds.width - Self.inset * 2, height: rowHeight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let panel = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+        NSColor.controlBackgroundColor.setFill()
+        panel.fill()
+        NSColor.separatorColor.setStroke()
+        panel.lineWidth = 1
+        panel.stroke()
+        for (index, word) in words.enumerated() {
+            let rect = rowRect(index)
+            let isSelected = index == selection
+            if isSelected {
+                NSColor.selectedContentBackgroundColor.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+            }
+            (word as NSString).draw(
+                at: NSPoint(x: rect.minX + 6, y: rect.minY + 3),
+                withAttributes: [
+                    .font: font,
+                    .foregroundColor: isSelected ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor
+                ]
+            )
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let index = words.indices.first(where: { rowRect($0).contains(point) }) else { return }
+        onSelect?(index)
+    }
+}
+
 @MainActor
 final class VirtualEditorScrollView: NSScrollView {
     private let canvas = VirtualEditorCanvas()
@@ -1098,6 +1157,18 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     }
 
     private var document: (any EditorDocument)?
+    /// The document as configured. `document` is its folded view while
+    /// folds exist; canvas offsets and lines are then folded coordinates.
+    private var baseDocument: (any EditorDocument)?
+    let foldModel = StructureFoldModel()
+    private var foldedDocument: FoldedEditorDocument?
+    private var stashedFoldsByResource: [String: StashedFolds] = [:]
+    private var foldableLineCache: [Int: Bool] = [:]
+    private struct StashedFolds {
+        let contentRevision: Int?
+        let externalContentRevision: Int?
+        let folds: [StructureFold]
+    }
     private var documentID: UUID?
     private var resourceID = ""
     private var onFirstDraw: ((UUID, String) -> Void)?
@@ -1126,6 +1197,21 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     private var isVimInsertMode = true
     private var inlineSuggestion: String?
     private var inlineSuggestionLocation: Int?
+    // A Text Replacement phrase replaces the typed shortcut before the caret
+    // instead of being appended to it (#959).
+    private var inlineSuggestionReplacesPrefix = false
+    private var inlineSuggestionSelectsCallArgument = false
+    // System dictionary completion lists every match below the caret (#926).
+    // The selected row is also the inline suggestion that Tab accepts.
+    // Each row is the text to insert; rows flagged in
+    // completionListReplacesPrefix replace completionListPrefix instead.
+    private var completionListSuffixes: [String] = []
+    private var completionListReplacesPrefix: [Bool] = []
+    private var completionListPrefix = ""
+    private var completionListSelection = 0
+    private var completionListNavigated = false
+    private var completionListOverlay: VirtualEditorCompletionListView?
+    private var completionListScrollObserver: NSObjectProtocol?
     private var onFontSizeChange: ((CGFloat) -> Void)?
     private var onTextMutation: ((EditorTextMutation) -> Bool)?
     private var pendingFontSizeDelta: CGFloat = 0
@@ -1209,6 +1295,8 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     private var htmlContextDocument: ObjectIdentifier?
     private var htmlContextGeneration: UInt64?
     private var htmlContexts: [Int: HTMLSyntaxState] = [:]
+    private var literalContextKey: (document: ObjectIdentifier, generation: UInt64, scanner: SyntaxLiteralScanner)?
+    private var literalContexts: [Int: SyntaxLiteralScanner.State] = [:]
     private var syntaxHighlightGeneration = 0
     private var visibleColors: [NSRange: NSColor] = [:]
     private var colorPickerPopover: NSPopover?
@@ -1236,10 +1324,13 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     private var lineHeight: CGFloat { max(1, (editorFont.ascender - editorFont.descender + editorFont.leading + 4) * lineHeightMultiplier) }
     private var editorFont: NSFont { resolvedEditorFont }
     private var gutterWidth: CGFloat {
-        let lineNumberWidth = CGFloat(max(1, document?.lineCount ?? 1).description.count) * editorFontSize * 0.7
+        let lineNumberWidth = CGFloat(max(1, (baseDocument ?? document)?.lineCount ?? 1).description.count) * editorFontSize * 0.7
         let colorPreviewAllowance: CGFloat = VirtualEditorHexColorPreview.isSupported(language: language) ? 18 : 0
-        return max(44, lineNumberWidth + 18 + colorPreviewAllowance)
+        return max(44, lineNumberWidth + 18 + colorPreviewAllowance + foldControlAllowance)
     }
+    /// Room at the gutter's trailing edge for fold controls.
+    private var foldControlAllowance: CGFloat { foldSyntax == nil ? 0 : 14 }
+    var foldSyntax: StructureFoldSyntax? { StructureFoldSyntax.forLanguage(language) }
     var minimumUsableViewportWidth: CGFloat {
         let characterWidth = ("m" as NSString).size(withAttributes: [.font: editorFont]).width
         return gutterWidth + 16 + characterWidth * 4
@@ -1423,10 +1514,12 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         NotificationCenter.default.addObserver(self, selector: #selector(updateFindHighlights(_:)), name: .updateEditorFindHighlights, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(replaceRange(_:)), name: .replaceEditorRangeRequested, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(moveSelectedLines(_:)), name: .moveSelectedLinesRequested, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(transformSelectedLines(_:)), name: .transformSelectedLinesRequested, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(insertBracketHelperToken(_:)), name: .insertBracketHelperTokenRequested, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(inspectWhitespaceScalars(_:)), name: .inspectWhitespaceScalarsRequested, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateVimMode(_:)), name: .vimModeStateDidChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(showInlineSuggestion(_:)), name: .showVirtualEditorInlineSuggestion, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleFoldCommand(_:)), name: .editorFoldCommandRequested, object: nil)
         registerForDraggedTypes([.fileURL, .URL, .string, .rtf])
     }
 
@@ -1452,7 +1545,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     @objc private func moveToLine(_ notification: Notification) {
         guard matchesDocument(notification), let line = notification.object as? Int else { return }
         clearInlineSuggestion()
-        let targetLine = max(0, line - 1)
+        let targetLine = canvasLineRevealing(documentLine: max(0, line - 1))
         reloadViewport(anchorLine: targetLine)
         let localLine = targetLine - viewportLineOrigin
         guard lineStarts.indices.contains(localLine) else { return }
@@ -1472,9 +1565,12 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
 
     @objc private func moveToRange(_ notification: Notification) {
         guard matchesDocument(notification),
-              let location = notification.userInfo?[EditorCommandUserInfo.rangeLocation] as? Int,
-              let length = notification.userInfo?[EditorCommandUserInfo.rangeLength] as? Int else { return }
+              let documentLocation = notification.userInfo?[EditorCommandUserInfo.rangeLocation] as? Int,
+              let documentLength = notification.userInfo?[EditorCommandUserInfo.rangeLength] as? Int else { return }
         clearInlineSuggestion()
+        let canvasRange = canvasRangeRevealing(NSRange(location: documentLocation, length: documentLength))
+        let location = canvasRange.location
+        let length = canvasRange.length
         let line = max(0, lineForAbsoluteOffset(location))
         reloadViewport(anchorLine: line)
         absoluteCaret = max(0, min(document?.utf16Length ?? location, location))
@@ -1495,26 +1591,46 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
             return
         }
         findMatchRanges = (notification.userInfo?[EditorCommandUserInfo.findMatchRanges] as? [NSValue] ?? [])
-            .map(\.rangeValue)
-        selectedFindMatchRange = (notification.userInfo?[EditorCommandUserInfo.selectedFindMatchRange] as? NSValue)?.rangeValue
+            .compactMap { visibleCanvasRange(forDocumentRange: $0.rangeValue) }
+        selectedFindMatchRange = ((notification.userInfo?[EditorCommandUserInfo.selectedFindMatchRange] as? NSValue)?.rangeValue)
+            .flatMap { visibleCanvasRange(forDocumentRange: $0) }
         needsDisplay = true
     }
 
     @objc private func moveSelectedLines(_ notification: Notification) {
         guard matchesDocument(notification),
               let rawDirection = notification.object as? String,
-              let direction = EditorLineMoveDirection(rawValue: rawDirection),
-              let documentID,
+              let direction = EditorLineMoveDirection(rawValue: rawDirection) else { return }
+        applyViewportLineEdit { text, localSelection in
+            editorLineMove(in: text, selectedRange: localSelection, direction: direction)
+        }
+    }
+
+    @objc private func transformSelectedLines(_ notification: Notification) {
+        guard matchesDocument(notification),
+              let rawTransform = notification.object as? String,
+              let transform = EditorLineTransform(rawValue: rawTransform),
+              viewport?.startColumnUTF16 == 0 else { return }
+        let language = notification.userInfo?[EditorCommandUserInfo.language] as? String ?? self.language
+        applyViewportLineEdit { text, localSelection in
+            editorLineTransform(in: text, selectedRange: localSelection, transform: transform, language: language)
+        }
+    }
+
+    /// Applies a line edit computed on the loaded viewport text, which holds
+    /// whole lines around the selection.
+    private func applyViewportLineEdit(_ edit: (String, NSRange) -> EditorLineMoveResult?) {
+        guard let documentID,
               let viewport,
               !isReadOnly else { return }
         let viewportRange = NSRange(location: viewport.startUTF16Offset, length: viewport.text.utf16.count)
-        guard NSLocationInRange(selection.location, viewportRange),
+        guard NSLocationInRange(selection.location, viewportRange) || selection.location == NSMaxRange(viewportRange),
               NSMaxRange(selection) <= NSMaxRange(viewportRange) else { return }
         let localSelection = NSRange(
             location: selection.location - viewport.startUTF16Offset,
             length: selection.length
         )
-        guard let result = editorLineMove(in: viewport.text, selectedRange: localSelection, direction: direction) else { return }
+        guard let result = edit(viewport.text, localSelection) else { return }
         let absoluteSelection = NSRange(
             location: viewport.startUTF16Offset + result.selectedRange.location,
             length: result.selectedRange.length
@@ -1537,10 +1653,13 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     @objc private func replaceRange(_ notification: Notification) {
         guard matchesDocument(notification),
               let documentID,
-              let location = notification.userInfo?[EditorCommandUserInfo.rangeLocation] as? Int,
-              let length = notification.userInfo?[EditorCommandUserInfo.rangeLength] as? Int,
+              let documentLocation = notification.userInfo?[EditorCommandUserInfo.rangeLocation] as? Int,
+              let documentLength = notification.userInfo?[EditorCommandUserInfo.rangeLength] as? Int,
               let replacement = notification.userInfo?[EditorCommandUserInfo.replacementText] as? String,
               !isReadOnly else { return }
+        let canvasRange = canvasRangeRevealing(NSRange(location: documentLocation, length: documentLength))
+        let location = canvasRange.location
+        let length = canvasRange.length
         let boundedLocation = max(0, min(document?.utf16Length ?? location, location))
         let boundedLength = max(0, min(length, (document?.utf16Length ?? boundedLocation) - boundedLocation))
         reloadViewport(anchorLine: lineForAbsoluteOffset(boundedLocation))
@@ -1637,6 +1756,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         let themeConfigurationKey = "\(themeRefreshToken)|\(syntaxThemeKey(for: resolvedTheme))|\(editorBaseThemeKey(for: resolvedTheme))"
         let key = "\(structuralConfigurationKey)|\(themeConfigurationKey)"
         let contentChanged = configuredContentRevision != contentRevision || configuredExternalContentRevision != externalContentRevision
+        var foldsInvalidated = false
         // Undo entries hold ranges into the text this view last saw. Another
         // document, or an edit made elsewhere (the other Side by Side pane, a
         // command, a reload from disk), invalidates them. Saving an untitled
@@ -1650,15 +1770,39 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                 || revisionStep < 0 || revisionStep > pendingOwnMutationCount {
                 pendingOwnMutationCount = 0
                 documentUndoManager.removeAllActions()
+                // Fold coordinates follow this view's own edits only.
+                foldsInvalidated = true
             } else {
                 pendingOwnMutationCount -= revisionStep
             }
+        }
+        let nextFoldSyntax = StructureFoldSyntax.forLanguage(language)
+        if isNewDocument {
+            stashFolds(forResource: previousResourceID)
+            foldModel.removeAll()
+            restoreFolds(
+                forResource: resourceID,
+                contentRevision: contentRevision,
+                externalContentRevision: externalContentRevision,
+                syntax: nextFoldSyntax
+            )
+        } else if !foldModel.isEmpty, foldsInvalidated || nextFoldSyntax != foldSyntax {
+            absoluteCaret = foldModel.documentOffset(forFoldedOffset: absoluteCaret)
+            selection = NSRange(location: absoluteCaret, length: 0)
+            selectionAnchor = nil
+            foldModel.removeAll()
+            // The installed window is in the former folded coordinates.
+            viewport = nil
+            viewportText = ""
+            lineStarts = [0]
+            viewportLines = []
         }
         let themeOnlyChanged = !isNewDocument && !lastConfigurationKey.isEmpty
             && structuralConfigurationKey == lastStructuralConfigurationKey
             && themeConfigurationKey != lastThemeConfigurationKey
             && !contentChanged
-        self.document = document
+        self.baseDocument = document
+        self.document = foldAwareDocument(for: document)
         self.documentID = documentID
         self.resourceID = resourceID
         self.documentDisplayName = displayName
@@ -1688,8 +1832,20 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         self.onFontSizeChange = onFontSizeChange
         self.onTextMutation = onTextMutation.map { apply in
             { [weak self] mutation in
-                let applied = apply(mutation)
-                if applied { self?.pendingOwnMutationCount += 1 }
+                guard let self else { return apply(mutation) }
+                guard let translated = self.documentMutationForFolds(mutation) else { return false }
+                let applied = apply(translated.mutation)
+                if applied {
+                    self.pendingOwnMutationCount += 1
+                    if let edit = translated.edit {
+                        self.foldModel.applyEdit(
+                            range: edit.range,
+                            replacementUTF16Length: edit.replacementLength,
+                            lineDelta: edit.lineDelta
+                        )
+                        self.document = self.foldAwareDocument(for: self.baseDocument)
+                    }
+                }
                 return applied
             }
         }
@@ -1762,11 +1918,11 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         visualRowsSnapshot = nil
         syntaxSpansByLine.removeAll(keepingCapacity: true)
         if isNewDocument {
-            absoluteCaret = min(max(0, caret ?? 0), document?.utf16Length ?? 0)
+            absoluteCaret = min(max(0, canvasOffset(forDocumentOffset: caret ?? 0)), self.document?.utf16Length ?? 0)
             selection = NSRange(location: absoluteCaret, length: 0)
             selectionAnchor = nil
         } else {
-            let documentLength = document?.utf16Length ?? absoluteCaret
+            let documentLength = self.document?.utf16Length ?? absoluteCaret
             absoluteCaret = min(max(0, absoluteCaret), documentLength)
             let selectionLocation = min(max(0, selection.location), documentLength)
             let selectionLength = min(max(0, selection.length), documentLength - selectionLocation)
@@ -1806,7 +1962,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                 )
             }
         } else {
-            let targetLine = (try? document?.position(atUTF16Offset: absoluteCaret).line) ?? 0
+            let targetLine = (try? self.document?.position(atUTF16Offset: absoluteCaret).line) ?? 0
             reloadViewport(anchorLine: targetLine)
             setFrameSize(NSSize(width: contentWidth, height: logicalHeight))
             if isNewDocument {
@@ -1893,10 +2049,10 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         for row in visibleRows {
             context.saveGState()
             if showsLineNumbers, row.isFirstFragment {
-                let lineNumber = "\(row.logicalLine + 1)" as NSString
+                let lineNumber = "\(documentLine(forCanvasLine: row.logicalLine) + 1)" as NSString
                 let numberWidth = lineNumber.size(withAttributes: [.font: editorFont]).width
                 lineNumber.draw(at: NSPoint(
-                    x: gutterWidth - numberWidth - Geometry.lineNumberTrailingInset,
+                    x: gutterWidth - numberWidth - Geometry.lineNumberTrailingInset - foldControlAllowance,
                     y: VirtualEditorVisualLayout.lineNumberOriginY(
                         baseline: row.baseline,
                         fontAscender: editorFont.ascender
@@ -1916,6 +2072,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
             drawWhitespaceAndIndentationDecorations(for: row, dark: dark)
         }
         drawHexColorSwatches(rows: visibleRows, dirtyRect: dirtyRect)
+        drawFoldDecorations(rows: visibleRows, dark: dark)
         drawMarkedText(rows: rows, context: context)
         drawInlineSuggestion(rows: rows, context: context)
         drawCaret(rows: rows)
@@ -1950,7 +2107,9 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
             nil
         ))
         let line = CTLineCreateWithAttributedString(NSAttributedString(
-            string: inlineSuggestion,
+            string: inlineSuggestionReplacesPrefix
+                ? " \u{2192} " + SystemWordCompletion.previewLine(forPhrase: inlineSuggestion)
+                : inlineSuggestion,
             attributes: [
                 .font: editorFont,
                 .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(0.6)
@@ -1961,6 +2120,131 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
             in: context,
             at: CGPoint(x: gutterWidth + Geometry.gutterTextInset + x, y: row.baseline),
             flippedCoordinates: isFlipped
+        )
+    }
+
+    private var isCompletionListVisible: Bool {
+        !completionListSuffixes.isEmpty && inlineSuggestion != nil
+            && inlineSuggestionLocation == absoluteCaret && selection.length == 0
+    }
+
+    /// The list lives in an overlay on the scroll view, not in the canvas:
+    /// a short document's canvas ends below its last line, so drawing there
+    /// would clip the list.
+    private func updateCompletionListOverlay() {
+        guard isCompletionListVisible,
+              let inlineSuggestionLocation,
+              let scrollView = enclosingScrollView else {
+            removeCompletionListOverlay()
+            return
+        }
+        let font = editorFont
+        let words = completionListSuffixes.indices.map(completionListWord(at:))
+        let attributes: [NSAttributedString.Key: Any] = [.font: font]
+        let textWidth = words.map { ($0 as NSString).size(withAttributes: attributes).width }.max() ?? 0
+        let rowHeight = ceil(font.ascender - font.descender + font.leading + 6)
+        let size = NSSize(
+            width: ceil(textWidth) + 20,
+            height: rowHeight * CGFloat(words.count) + VirtualEditorCompletionListView.inset * 2
+        )
+        // Canvas coordinates: the caret's line top, and the whole viewport
+        // (the clip view's bounds), which can reach past the canvas.
+        let lineTop = caretPoint(localLocation: inlineSuggestionLocation - viewportLineOriginStartUTF16)
+        let viewportRect = scrollView.contentView.bounds
+        let prefixWidth = (completionListPrefix as NSString).size(withAttributes: attributes).width
+        var originX = lineTop.x - prefixWidth - 10
+        originX = min(max(viewportRect.minX + 4, originX), max(viewportRect.minX + 4, viewportRect.maxX - size.width - 4))
+        let below = lineTop.y + lineHeight + 2
+        let above = lineTop.y - size.height - 2
+        let originY = below + size.height <= viewportRect.maxY || above < viewportRect.minY ? below : above
+        let canvasFrame = NSRect(origin: NSPoint(x: originX, y: originY), size: size)
+        let overlay: VirtualEditorCompletionListView
+        if let existing = completionListOverlay, existing.superview === scrollView {
+            overlay = existing
+        } else {
+            removeCompletionListOverlay()
+            overlay = VirtualEditorCompletionListView()
+            overlay.onSelect = { [weak self] index in self?.acceptCompletionListRow(index) }
+            scrollView.addSubview(overlay, positioned: .above, relativeTo: nil)
+            completionListOverlay = overlay
+            completionListScrollObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateCompletionListOverlay() }
+            }
+        }
+        overlay.frame = convert(canvasFrame, to: scrollView)
+        overlay.update(
+            words: words,
+            selection: completionListSelection,
+            rowHeight: rowHeight,
+            font: font,
+            appearance: NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        )
+    }
+
+    private func removeCompletionListOverlay() {
+        if let completionListScrollObserver {
+            NotificationCenter.default.removeObserver(completionListScrollObserver)
+        }
+        completionListScrollObserver = nil
+        completionListOverlay?.removeFromSuperview()
+        completionListOverlay = nil
+    }
+
+    /// The row as shown in the list: the completed word, or the Text
+    /// Replacement phrase that replaces the typed shortcut.
+    private func completionListWord(at index: Int) -> String {
+        let insertion = completionListSuffixes[index]
+        return completionListRowReplacesPrefix(index)
+            ? SystemWordCompletion.previewLine(forPhrase: insertion)
+            : completionListPrefix + insertion
+    }
+
+    private func completionListRowReplacesPrefix(_ index: Int) -> Bool {
+        completionListReplacesPrefix.indices.contains(index) && completionListReplacesPrefix[index]
+    }
+
+    private func acceptCompletionListRow(_ index: Int) {
+        guard isCompletionListVisible, completionListSuffixes.indices.contains(index),
+              let location = inlineSuggestionLocation else { return }
+        // Taking focus back can clear the list (the Vim mode refresh does),
+        // so read the word first and restore it only if the caret is unchanged.
+        let suffix = completionListSuffixes[index]
+        let replacesPrefix = completionListRowReplacesPrefix(index)
+        let prefix = completionListPrefix
+        window?.makeFirstResponder(self)
+        guard absoluteCaret == location, selection.length == 0 else { return }
+        inlineSuggestion = suffix
+        inlineSuggestionLocation = location
+        inlineSuggestionReplacesPrefix = replacesPrefix
+        completionListPrefix = prefix
+        acceptInlineSuggestion()
+    }
+
+    private func moveCompletionListSelection(by delta: Int) {
+        let count = completionListSuffixes.count
+        guard count > 0 else { return }
+        completionListSelection = (completionListSelection + delta + count) % count
+        completionListNavigated = true
+        inlineSuggestion = completionListSuffixes[completionListSelection]
+        inlineSuggestionReplacesPrefix = completionListRowReplacesPrefix(completionListSelection)
+        announceCompletionListSelection()
+        updateCompletionListOverlay()
+        needsDisplay = true
+    }
+
+    private func announceCompletionListSelection() {
+        guard completionListSuffixes.indices.contains(completionListSelection) else { return }
+        NSAccessibility.post(
+            element: self,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: completionListWord(at: completionListSelection),
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue
+            ]
         )
     }
 
@@ -2393,6 +2677,9 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         window?.makeFirstResponder(self)
         clearInlineSuggestion()
         let point = convert(event.locationInWindow, from: nil)
+        if event.clickCount == 1, !event.modifierFlags.contains(.shift), handleFoldClick(at: point) {
+            return
+        }
         if let target = hexColorSwatchTargets(rows: visualRows()).first(where: { $0.rect.contains(point) }) {
             presentColorPicker(for: target.literal, relativeTo: target.rect)
             return
@@ -2446,11 +2733,11 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                 absoluteStart: viewportLine.startUTF16
             )
             guard !literals.isEmpty, !linesWithSwatches.contains(row.logicalLine) else { continue }
-            let lineNumber = "\(row.logicalLine + 1)" as NSString
+            let lineNumber = "\(documentLine(forCanvasLine: row.logicalLine) + 1)" as NSString
             let numberWidth = lineNumber.size(withAttributes: [.font: editorFont]).width
             let swatchSize: CGFloat = 10
             let rect = NSRect(
-                x: max(2, gutterWidth - numberWidth - Geometry.lineNumberTrailingInset - 14),
+                x: max(2, gutterWidth - numberWidth - Geometry.lineNumberTrailingInset - foldControlAllowance - 14),
                 y: row.baseline - lineHeight + 5,
                 width: swatchSize,
                 height: swatchSize
@@ -2588,6 +2875,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         selectionAnchor = nil
         let sanitized = EditorTextSanitizer.sanitize(raw)
         guard replaceSelection(with: sanitized) else { return false }
+        revealCaretAfterInsertion()
         NotificationCenter.default.post(name: .pastedText, object: sanitized)
         return true
     }
@@ -2603,6 +2891,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         }
         menu.addItem(withTitle: "Select All", action: #selector(selectAll(_:)), keyEquivalent: "")
         for item in menu.items { item.target = self }
+        addFoldMenuItems(to: menu)
         if selection.length > 0 {
             menu.addItem(.separator())
             let snapshot = NSMenuItem(
@@ -2666,7 +2955,33 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
             NotificationCenter.default.post(name: .markdownFormattingRequested, object: command)
             return
         }
-        if modifiers.isEmpty,
+        // Arrow keys always carry the function and numeric-pad flags, and
+        // Caps Lock is a state, so none of them count as modifiers here.
+        let typedModifiers = modifiers.subtracting([.function, .numericPad, .capsLock])
+        if typedModifiers.isEmpty, isCompletionListVisible {
+            switch event.keyCode {
+            case 125:
+                moveCompletionListSelection(by: 1)
+                return
+            case 126:
+                moveCompletionListSelection(by: -1)
+                return
+            case 53:
+                clearInlineSuggestion()
+                return
+            case 36, 76:
+                // Return accepts only a word the user picked with the arrow
+                // keys, so ending a line after a complete word stays a newline.
+                // A Text Replacement the user defined is accepted directly (#959).
+                // The Xcode-style setting makes Return accept any listed one.
+                if completionListNavigated || inlineSuggestionReplacesPrefix
+                    || UserDefaults.standard.bool(forKey: CompletionHeuristics.returnAcceptsCompletionDefaultsKey),
+                   acceptInlineSuggestion() { return }
+            default:
+                break
+            }
+        }
+        if typedModifiers.isEmpty,
            (event.keyCode == 48 || event.keyCode == 124),
            acceptInlineSuggestion() {
             return
@@ -2892,19 +3207,51 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     @objc private func showInlineSuggestion(_ notification: Notification) {
         guard matchesDocument(notification),
               let suggestion = notification.userInfo?[EditorCommandUserInfo.replacementText] as? String,
-              let location = notification.userInfo?[EditorCommandUserInfo.completionCaretOffset] as? Int,
+              let documentLocation = notification.userInfo?[EditorCommandUserInfo.completionCaretOffset] as? Int,
               !suggestion.isEmpty,
               selection.length == 0,
-              absoluteCaret == location else { return }
-        inlineSuggestion = EditorTextSanitizer.sanitize(suggestion)
+              absoluteCaret == canvasOffset(forDocumentOffset: documentLocation) else { return }
+        let location = absoluteCaret
+        let prefix = notification.userInfo?[EditorCommandUserInfo.completionWordPrefix] as? String ?? ""
+        let sanitizeRows: ([String]) -> [String] = { rows in
+            rows.map(EditorTextSanitizer.sanitize).filter { !$0.isEmpty && !$0.contains(where: \.isNewline) }
+        }
+        // Text Replacement phrases may span lines; the list previews them on
+        // one line and accepting one inserts every line (#994).
+        let replacements = prefix.isEmpty ? [] : (
+            notification.userInfo?[EditorCommandUserInfo.completionPrefixReplacements] as? [String] ?? []
+        ).map(EditorTextSanitizer.sanitize).filter { !$0.isEmpty }
+        let suffixes = prefix.isEmpty ? [] : sanitizeRows(
+            notification.userInfo?[EditorCommandUserInfo.completionCandidates] as? [String] ?? []
+        )
+        let candidates = replacements + suffixes
+        completionListPrefix = candidates.isEmpty ? "" : prefix
+        completionListSuffixes = candidates
+        completionListReplacesPrefix = replacements.map { _ in true } + suffixes.map { _ in false }
+        completionListSelection = 0
+        completionListNavigated = false
+        inlineSuggestion = candidates.first ?? EditorTextSanitizer.sanitize(suggestion)
+        inlineSuggestionReplacesPrefix = !replacements.isEmpty
+        inlineSuggestionSelectsCallArgument = replacements.isEmpty
+            && notification.userInfo?[EditorCommandUserInfo.completionSelectsCallArgument] as? Bool == true
         inlineSuggestionLocation = location
+        if !candidates.isEmpty { announceCompletionListSelection() }
+        updateCompletionListOverlay()
         needsDisplay = true
     }
 
     private func clearInlineSuggestion() {
-        guard inlineSuggestion != nil || inlineSuggestionLocation != nil else { return }
+        guard inlineSuggestion != nil || inlineSuggestionLocation != nil || !completionListSuffixes.isEmpty else { return }
         inlineSuggestion = nil
         inlineSuggestionLocation = nil
+        inlineSuggestionReplacesPrefix = false
+        inlineSuggestionSelectsCallArgument = false
+        completionListSuffixes = []
+        completionListReplacesPrefix = []
+        completionListPrefix = ""
+        completionListSelection = 0
+        completionListNavigated = false
+        removeCompletionListOverlay()
         needsDisplay = true
     }
 
@@ -2916,8 +3263,49 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
             clearInlineSuggestion()
             return false
         }
+        let replacedShortcut = inlineSuggestionReplacesPrefix ? completionListPrefix : ""
+        let typedPrefix = completionListPrefix
+        let selectsCallArgument = inlineSuggestionSelectsCallArgument
         clearInlineSuggestion()
-        return replaceSelection(with: suggestion)
+        if !replacedShortcut.isEmpty {
+            // Replace the typed Text Replacement shortcut, but only if it is
+            // still the text right before the caret.
+            let caretSelection = selection
+            let range = NSRange(location: absoluteCaret - replacedShortcut.utf16.count, length: replacedShortcut.utf16.count)
+            guard range.location >= 0,
+                  let document,
+                  NSMaxRange(range) <= document.utf16Length,
+                  (try? document.text(inUTF16Range: range)) == replacedShortcut else { return false }
+            selection = range
+            selectionAnchor = nil
+            guard replaceSelection(with: suggestion) else {
+                selection = caretSelection
+                return false
+            }
+            return true
+        }
+        let insertionStart = absoluteCaret
+        guard replaceSelection(with: suggestion) else { return false }
+        if selectsCallArgument {
+            selectCallArgument(inCompletion: typedPrefix + suggestion,
+                               completionStart: insertionStart - typedPrefix.utf16.count)
+        }
+        return true
+    }
+
+    /// After a function completion such as `print(string)`, selects the first
+    /// argument so typing replaces it; a call without arguments leaves the
+    /// caret after its closing parenthesis.
+    private func selectCallArgument(inCompletion completion: String, completionStart: Int) {
+        guard let placeholder = CompletionHeuristics.callArgumentPlaceholderRange(in: completion),
+              completionStart >= 0 else { return }
+        let location = completionStart + placeholder.location
+        guard NSMaxRange(NSRange(location: location, length: placeholder.length)) <= (document?.utf16Length ?? 0) else { return }
+        selection = NSRange(location: location, length: placeholder.length)
+        absoluteCaret = NSMaxRange(selection)
+        selectionAnchor = placeholder.length > 0 ? location : nil
+        publishCaret()
+        needsDisplay = true
     }
 
     private func insertConfiguredIndentation() {
@@ -3121,7 +3509,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
             userInfo: [
                 EditorCommandUserInfo.windowNumber: window?.windowNumber ?? -1,
                 EditorCommandUserInfo.inspectionMessage:
-                    "Line \(lineForAbsoluteOffset(absoluteCaret) + 1) at UTF16@\(absoluteCaret), whitespace scalars:\n\(body)"
+                    "Line \(documentLine(forCanvasLine: lineForAbsoluteOffset(absoluteCaret)) + 1) at UTF16@\(documentOffset(forCanvasOffset: absoluteCaret)), whitespace scalars:\n\(body)"
             ]
         )
     }
@@ -3165,10 +3553,12 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     }
 
     private func registerUndo(replacement: String, range: NSRange, inverseReplacement: String) {
+        // Undo outlives fold changes, so it keeps document coordinates.
+        let undoRange = documentRange(forCanvasRange: range)
         documentUndoManager.registerUndo(withTarget: self) { target in
             target.applyUndoableReplacement(
                 replacement,
-                range: range,
+                range: target.canvasRangeRevealing(undoRange),
                 inverseReplacement: inverseReplacement
             )
         }
@@ -3268,7 +3658,8 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
     private func copySelection() {
         guard selection.length > 0 else { return }
         let local = selection.location - viewportStartUTF16
-        guard local >= 0, NSMaxRange(selection) <= viewportStartUTF16 + viewportText.utf16.count else {
+        // With folds, the viewport lacks hidden lines; the document adapter includes them.
+        guard foldModel.isEmpty, local >= 0, NSMaxRange(selection) <= viewportStartUTF16 + viewportText.utf16.count else {
             guard let document else { return }
             let location = min(max(0, selection.location), document.utf16Length)
             let length = min(max(0, selection.length), document.utf16Length - location)
@@ -3295,8 +3686,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         replaceSelection(with: "")
     }
 
-    private func pasteSelection() {
-        let pasteboard = NSPasteboard.general
+    func pasteSelection(from pasteboard: NSPasteboard = .general) {
         if publishFileURLs(from: pasteboard) { return }
         guard let text = plainString(from: pasteboard) else { return }
         if let fileURL = fileURL(from: text) {
@@ -3305,7 +3695,20 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         }
         let sanitized = EditorTextSanitizer.sanitize(text)
         guard replaceSelection(with: sanitized) else { return }
+        revealCaretAfterInsertion()
         NotificationCenter.default.post(name: .pastedText, object: sanitized)
+    }
+
+    /// A paste can add more lines than one bounded viewport holds. Grow the
+    /// canvas to the new line count and scroll to the caret, so the visible
+    /// region is the loaded viewport around the caret. Otherwise the view stays
+    /// at the old scroll offset while the next configure loads the lines around
+    /// the caret, and the visible rows draw empty until the user scrolls.
+    private func revealCaretAfterInsertion() {
+        recalculateVisualMetrics()
+        setFrameSize(NSSize(width: contentWidth, height: logicalHeight))
+        ensureCaretVisible()
+        needsDisplay = true
     }
 
     @discardableResult
@@ -3563,6 +3966,12 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
               absoluteCaret <= viewport.startUTF16Offset + viewport.text.utf16.count,
               let revision = configuredContentRevision,
               let externalRevision = configuredExternalContentRevision else { return }
+        // A folded window belongs to the fold state; folds are restored with
+        // the tab and re-read instead.
+        guard foldModel.isEmpty else {
+            renderCache.remove { $0.resourceID == resourceID }
+            return
+        }
         let key = ViewportCacheKey(resourceID: resourceID, documentID: documentID,
                                    contentRevision: revision, externalContentRevision: externalRevision,
                                    caret: absoluteCaret, configuration: lastConfigurationKey, width: viewportSize.width)
@@ -3664,6 +4073,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         lineStarts = [0]
         attributedLineCache.removeAll(keepingCapacity: true)
         visualFragmentCache.removeAll(keepingCapacity: true)
+        foldableLineCache.removeAll(keepingCapacity: true)
         var offset = 0
         for scalar in viewportText.utf16 { offset += 1; if scalar == 10 { lineStarts.append(offset) } }
         let nsViewportText = viewportText as NSString
@@ -3746,6 +4156,52 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         return state
     }
 
+    /// Returns the string or block comment still open where the viewport
+    /// starts, so its continuation lines are colored as such.
+    private func literalContext(
+        before target: EditorDocumentViewport,
+        scanner: SyntaxLiteralScanner
+    ) async throws -> SyntaxLiteralScanner.State {
+        guard let document, target.startByteOffset > 0 else { return nil }
+        let identity = ObjectIdentifier(document)
+        if literalContextKey?.document != identity
+            || literalContextKey?.generation != target.generation
+            || literalContextKey?.scanner != scanner {
+            literalContexts = [0: nil]
+            literalContextKey = (identity, target.generation, scanner)
+        }
+        let start = literalContexts.keys.filter { $0 <= target.startByteOffset }.max() ?? 0
+        var state = literalContexts[start] ?? nil
+        var offset = start
+        var pending = ""
+        while offset < target.startByteOffset {
+            try Task.checkCancellation()
+            let chunk = try document.textChunk(startByteOffset: offset, maximumByteCount: min(64 * 1024, target.startByteOffset - offset))
+            guard chunk.byteCount > 0 else { throw FileBackedTextDocument.Error.invalidRange }
+            offset += chunk.byteCount
+            let source = pending + chunk.text
+            let initialState = state
+            let isFinal = offset == target.startByteOffset
+            let worker = Task.detached(priority: .userInitiated) {
+                let text = source as NSString
+                // Stop at the last line break so a delimiter split across chunks is seen whole.
+                var length = text.length
+                if !isFinal {
+                    let lastBreak = text.rangeOfCharacter(from: .newlines, options: .backwards)
+                    length = lastBreak.location == NSNotFound ? 0 : NSMaxRange(lastBreak)
+                }
+                var nextState = initialState
+                _ = scanner.literals(in: text, range: NSRange(location: 0, length: length), state: &nextState)
+                return (nextState, text.substring(from: length))
+            }
+            (state, pending) = await worker.value
+            try Task.checkCancellation()
+        }
+        if literalContexts.count >= 128 { literalContexts = [0: nil] }
+        literalContexts[target.startByteOffset] = state
+        return state
+    }
+
     private func scheduleSyntaxHighlighting() {
         syntaxHighlightTask?.cancel()
         syntaxHighlightingComplete = false
@@ -3763,6 +4219,8 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         let usesMarkdownSourceFonts = isMarkdownSyntaxLanguage(syntaxLanguage)
         let htmlText = viewportText
         let htmlViewport = isHTMLLikeSyntaxLanguage(syntaxLanguage) ? viewport : nil
+        let literalScanner = SyntaxLiteralScanner.forLanguage(syntaxLanguage)
+        let literalViewport = literalScanner == nil ? nil : viewport
         syntaxHighlightSignposter.emitEvent("queued_macos")
         syntaxHighlightTask = Task { [weak self] in
             let initialHTMLState: HTMLSyntaxState?
@@ -3770,6 +4228,12 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                 do { initialHTMLState = try await self?.htmlContext(before: htmlViewport, colors: colors) }
                 catch { return }
             } else { initialHTMLState = nil }
+            var initialLiteralState: SyntaxLiteralScanner.State = nil
+            if let literalScanner, let literalViewport {
+                do { initialLiteralState = try await self?.literalContext(before: literalViewport, scanner: literalScanner) ?? nil }
+                catch { return }
+            }
+            let startingLiteralState = initialLiteralState
             guard !Task.isCancelled else { return }
             let worker = Task.detached(priority: .userInitiated) {
                 var result: [Int: [VirtualEditorSyntaxSpan]] = [:]
@@ -3832,14 +4296,25 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                     }
                     return result
                 }
+                // Upstream v2.2.2: track block comments / raw strings across lines.
+                var literalState = startingLiteralState
                 for line in lines {
                     guard !Task.isCancelled else { return result }
+                    let lineStartLiteralState = literalState
+                    let literals = literalScanner?.literals(
+                        in: line.text as NSString,
+                        range: NSRange(location: 0, length: (line.text as NSString).length),
+                        state: &literalState
+                    ) ?? []
+                    // Lines inside or opening a multi-line string or comment depend
+                    // on earlier lines, so they skip the per-text cache.
+                    let dependsOnEarlierLines = lineStartLiteralState != nil || literalState != nil
                     let cacheKey = VirtualEditorSyntaxLineCacheKey(
                         language: syntaxLanguage,
                         theme: syntaxTheme,
                         text: line.text
                     )
-                    if let cachedSpans = VirtualEditorSyntaxLineCache.spans(for: cacheKey) {
+                    if !dependsOnEarlierLines, let cachedSpans = VirtualEditorSyntaxLineCache.spans(for: cacheKey) {
                         if !cachedSpans.isEmpty { result[line.localLine] = cachedSpans }
                         continue
                     }
@@ -3848,7 +4323,7 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                         around: NSRange(location: 0, length: source.length), in: source, padding: 0
                     )
                     guard range.length > 0 else {
-                        VirtualEditorSyntaxLineCache.store([], for: cacheKey)
+                        if !dependsOnEarlierLines { VirtualEditorSyntaxLineCache.store([], for: cacheKey) }
                         continue
                     }
                     var lineSpans: [VirtualEditorSyntaxSpan] = []
@@ -3883,6 +4358,15 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                         .filter { $0.priority == 1 }
                         .map(\.span)
                         .filter { syntaxRangeIsUnoccupied($0.range, occupiedRanges: occupiedRanges) })
+                    // Strings and comments the scanner found are colored as such only.
+                    if !literals.isEmpty {
+                        lineSpans.removeAll { span in
+                            literals.contains { NSIntersectionRange($0.range, span.range).length > 0 }
+                        }
+                        lineSpans.append(contentsOf: literals.map {
+                            VirtualEditorSyntaxSpan(range: $0.range, color: $0.isComment ? colors.comment : colors.string)
+                        })
+                    }
                     if formattingTheme.boldKeywords {
                         for pattern in emphasisPatterns.keyword {
                             guard !Task.isCancelled else { return result }
@@ -3924,7 +4408,24 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                             VirtualEditorSyntaxSpan(range: $0.range, bold: $0.bold, italic: $0.italic)
                         })
                     }
-                    VirtualEditorSyntaxLineCache.store(lineSpans, for: cacheKey)
+                    if !literals.isEmpty {
+                        // No bold keywords inside strings and comments, and no
+                        // comment italics that start inside a string. Links stay underlined.
+                        lineSpans.removeAll { span in
+                            guard span.color == nil, !span.underline else { return false }
+                            return literals.contains { literal in
+                                span.bold
+                                    ? NSIntersectionRange(literal.range, span.range).length > 0
+                                    : literal.range.location < span.range.location && span.range.location < NSMaxRange(literal.range)
+                            }
+                        }
+                        if formattingTheme.italicComments {
+                            lineSpans.append(contentsOf: literals.lazy.filter(\.isComment).map {
+                                VirtualEditorSyntaxSpan(range: $0.range, italic: true)
+                            })
+                        }
+                    }
+                    if !dependsOnEarlierLines { VirtualEditorSyntaxLineCache.store(lineSpans, for: cacheKey) }
                     if !lineSpans.isEmpty { result[line.localLine] = lineSpans }
                 }
                 return result
@@ -3979,14 +4480,19 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         let localCaret = absoluteCaret - viewportLineOriginStartUTF16
         guard localCaret > 0, localCaret <= viewportText.utf16.count else { return }
         let start = max(0, localCaret - 1_200)
-        let context = (viewportText as NSString).substring(with: NSRange(location: start, length: localCaret - start))
+        let nsViewportText = viewportText as NSString
+        let context = nsViewportText.substring(with: NSRange(location: start, length: localCaret - start))
+        let nextCharacter = localCaret < nsViewportText.length
+            ? nsViewportText.substring(with: nsViewportText.rangeOfComposedCharacterSequence(at: localCaret))
+            : ""
         NotificationCenter.default.post(
             name: .virtualEditorTextDidChange,
             object: nil,
             userInfo: [
                 EditorCommandUserInfo.documentID: documentID.uuidString,
-                EditorCommandUserInfo.completionCaretOffset: absoluteCaret,
-                EditorCommandUserInfo.completionContext: context
+                EditorCommandUserInfo.completionCaretOffset: documentOffset(forCanvasOffset: absoluteCaret),
+                EditorCommandUserInfo.completionContext: context,
+                EditorCommandUserInfo.completionNextCharacter: nextCharacter
             ]
         )
     }
@@ -4002,15 +4508,409 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                   NSMaxRange(selection) <= viewportLineOriginStartUTF16 + viewportText.utf16.count else { return "" }
             return (viewportText as NSString).substring(with: NSRange(location: selection.location - viewportLineOriginStartUTF16, length: selection.length))
         }()
-        NotificationCenter.default.post(name: .caretPositionDidChange, object: nil, userInfo: [EditorCommandUserInfo.documentID: documentID.uuidString, "location": absoluteCaret, "line": viewportLineOrigin + localLine + 1, "column": localCaret - lineStart + 1 + (localLine == 0 ? viewport?.startColumnUTF16 ?? 0 : 0)])
+        NotificationCenter.default.post(name: .caretPositionDidChange, object: nil, userInfo: [EditorCommandUserInfo.documentID: documentID.uuidString, "location": documentOffset(forCanvasOffset: absoluteCaret), "line": documentLine(forCanvasLine: viewportLineOrigin + localLine) + 1, "column": localCaret - lineStart + 1 + (localLine == 0 ? viewport?.startColumnUTF16 ?? 0 : 0)])
         NotificationCenter.default.post(
             name: .editorSelectionDidChange,
             object: selectedText,
             userInfo: [
                 EditorCommandUserInfo.documentID: documentID.uuidString,
-                "range": NSValue(range: selection)
+                "range": NSValue(range: documentRange(forCanvasRange: selection))
             ]
         )
+    }
+}
+
+// MARK: - Structure folding
+
+/// Commands for `editorFoldCommandRequested`, posted as the notification object.
+enum EditorFoldCommand: String {
+    case fold
+    case unfold
+    case foldAll
+    case unfoldAll
+}
+
+extension VirtualEditorCanvas {
+    /// The view the canvas reads: the folded document while folds exist.
+    fileprivate func foldAwareDocument(for base: (any EditorDocument)?) -> (any EditorDocument)? {
+        guard let base, !foldModel.isEmpty else {
+            foldedDocument = nil
+            return base
+        }
+        if let foldedDocument, foldedDocument.base === base { return foldedDocument }
+        let folded = FoldedEditorDocument(base: base, model: foldModel)
+        foldedDocument = folded
+        return folded
+    }
+
+    fileprivate func stashFolds(forResource resource: String) {
+        guard !resource.isEmpty else { return }
+        guard !foldModel.isEmpty else {
+            stashedFoldsByResource.removeValue(forKey: resource)
+            return
+        }
+        if stashedFoldsByResource[resource] == nil, stashedFoldsByResource.count >= 16,
+           let evicted = stashedFoldsByResource.keys.first {
+            stashedFoldsByResource.removeValue(forKey: evicted)
+        }
+        stashedFoldsByResource[resource] = StashedFolds(
+            contentRevision: configuredContentRevision,
+            externalContentRevision: configuredExternalContentRevision,
+            folds: foldModel.folds
+        )
+    }
+
+    /// Folds come back with a tab only when its text is unchanged since.
+    fileprivate func restoreFolds(
+        forResource resource: String,
+        contentRevision: Int,
+        externalContentRevision: Int,
+        syntax: StructureFoldSyntax?
+    ) {
+        guard let stashed = stashedFoldsByResource.removeValue(forKey: resource),
+              syntax != nil,
+              stashed.contentRevision == contentRevision,
+              stashed.externalContentRevision == externalContentRevision else { return }
+        foldModel.setFolds(stashed.folds)
+    }
+
+    // MARK: Coordinates
+
+    func documentOffset(forCanvasOffset offset: Int) -> Int {
+        foldModel.isEmpty ? offset : foldModel.documentOffset(forFoldedOffset: offset)
+    }
+
+    func canvasOffset(forDocumentOffset offset: Int) -> Int {
+        foldModel.isEmpty ? offset : foldModel.foldedOffset(forDocumentOffset: offset)
+    }
+
+    func documentRange(forCanvasRange range: NSRange) -> NSRange {
+        foldModel.isEmpty ? range : foldModel.documentRange(forFoldedRange: range)
+    }
+
+    func documentLine(forCanvasLine line: Int) -> Int {
+        foldModel.isEmpty ? line : foldModel.documentLine(forFoldedLine: line)
+    }
+
+    /// A document range in canvas coordinates, or nil while it is folded away.
+    fileprivate func visibleCanvasRange(forDocumentRange range: NSRange) -> NSRange? {
+        guard !foldModel.isEmpty else { return range }
+        let mapped = foldModel.foldedRange(forDocumentRange: range)
+        return mapped.length == range.length ? mapped : nil
+    }
+
+    /// Opens folds that hide `range`, then maps it to canvas coordinates.
+    fileprivate func canvasRangeRevealing(_ range: NSRange) -> NSRange {
+        guard !foldModel.isEmpty else { return range }
+        changeFolds { foldModel.reveal(range) }
+        return foldModel.foldedRange(forDocumentRange: range)
+    }
+
+    fileprivate func canvasLineRevealing(documentLine line: Int) -> Int {
+        guard !foldModel.isEmpty else { return line }
+        changeFolds { foldModel.reveal(line: line) }
+        return foldModel.foldedLine(forDocumentLine: line)
+    }
+
+    /// Maps a canvas edit to the document. An edit that would replace folded
+    /// lines it cannot show opens those folds instead and is not applied.
+    fileprivate func documentMutationForFolds(
+        _ mutation: EditorTextMutation
+    ) -> (mutation: EditorTextMutation, edit: (range: NSRange, replacementLength: Int, lineDelta: Int)?)? {
+        guard !foldModel.isEmpty else { return (mutation, nil) }
+        let canvasRange = mutation.viewport.map {
+            NSRange(location: $0.startUTF16Offset + mutation.range.location, length: mutation.range.length)
+        } ?? mutation.range
+        if foldModel.foldedRangeSpansHiddenText(canvasRange) {
+            let start = foldModel.documentOffset(forFoldedOffset: canvasRange.location)
+            let end = foldModel.documentOffset(forFoldedOffset: NSMaxRange(canvasRange))
+            changeFolds { foldModel.reveal(NSRange(location: start, length: max(0, end - start))) }
+            return nil
+        }
+        let range = foldModel.documentRange(forFoldedRange: canvasRange)
+        let lineDelta = baseDocument.flatMap {
+            try? FoldedEditorDocument.lineDelta(in: $0, replacing: range, with: mutation.replacement)
+        } ?? 0
+        return (
+            EditorTextMutation(documentID: mutation.documentID, range: range, replacement: mutation.replacement),
+            (range, mutation.replacement.utf16.count, lineDelta)
+        )
+    }
+
+    /// Applies a fold change, keeping the caret, selection, and the first
+    /// visible document line where they were.
+    fileprivate func changeFolds(_ change: () -> Bool) {
+        let caret = documentOffset(forCanvasOffset: absoluteCaret)
+        let selectionStart = documentOffset(forCanvasOffset: selection.location)
+        let selectionEnd = documentOffset(forCanvasOffset: NSMaxRange(selection))
+        let anchor = selectionAnchor.map { documentOffset(forCanvasOffset: $0) }
+        let scrollView = enclosingScrollView
+        let scrollY = scrollView?.contentView.bounds.minY ?? 0
+        let rows = visualRows()
+        let topRow = visualRow(closestToBaseline: scrollY + editorFont.ascender + 2, in: rows)
+        let topDocumentLine = topRow.map { documentLine(forCanvasLine: $0.logicalLine) }
+        let topRowOffsetY = topRow.map { scrollY - ($0.baseline - editorFont.ascender - 2) } ?? 0
+        guard change() else { return }
+        document = foldAwareDocument(for: baseDocument)
+        absoluteCaret = canvasOffset(forDocumentOffset: caret)
+        let start = canvasOffset(forDocumentOffset: selectionStart)
+        selection = NSRange(location: start, length: max(0, canvasOffset(forDocumentOffset: selectionEnd) - start))
+        selectionAnchor = anchor.map { canvasOffset(forDocumentOffset: $0) }
+        clearInlineSuggestion()
+        foldableLineCache.removeAll()
+        let topLine = topDocumentLine.map { foldModel.isEmpty ? $0 : foldModel.foldedLine(forDocumentLine: $0) }
+        reloadViewport(anchorLine: topLine ?? lineForAbsoluteOffset(absoluteCaret))
+        recalculateVisualMetrics()
+        setFrameSize(NSSize(width: contentWidth, height: logicalHeight))
+        if let scrollView, let topLine {
+            let rowTop = CGFloat(visualRowIndexForFolding.rowOrigin(forLogicalLine: topLine)) * lineHeight
+            let maximumY = max(0, frame.height - scrollView.contentView.bounds.height)
+            scrollView.contentView.scroll(to: NSPoint(
+                x: scrollView.contentView.bounds.minX,
+                y: min(max(0, rowTop + topRowOffsetY), maximumY)
+            ))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+        lastScrollY = scrollView?.contentView.bounds.minY ?? lastScrollY
+        lastReloadAnchorLine = viewportLineOrigin
+        publishCaret()
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    private var visualRowIndexForFolding: VirtualEditorVisualRowIndex {
+        VirtualEditorVisualRowIndex(logicalLineCount: document?.lineCount ?? 1, estimatedRowsPerLogicalLine: estimatedRowsPerLogicalLine)
+    }
+
+    // MARK: Commands
+
+    /// True when the canvas line can start a fold or is a folded header.
+    fileprivate func canvasLineIsFoldable(_ line: Int) -> Bool {
+        guard let syntax = foldSyntax else { return false }
+        if !foldModel.isEmpty, foldModel.visibleFold(headerLine: documentLine(forCanvasLine: line)) != nil { return true }
+        let localLine = line - viewportLineOrigin
+        guard viewportLines.indices.contains(localLine) else { return false }
+        if let cached = foldableLineCache[localLine] { return cached }
+        let foldable = StructureFoldScanner.lineOpensStructure(viewportLines[localLine].text, syntax: syntax)
+        foldableLineCache[localLine] = foldable
+        return foldable
+    }
+
+    fileprivate func canvasLineIsFolded(_ line: Int) -> Bool {
+        !foldModel.isEmpty && foldModel.visibleFold(headerLine: documentLine(forCanvasLine: line)) != nil
+    }
+
+    /// Folds or unfolds the structure that starts on `line` (canvas line).
+    @discardableResult
+    func toggleFold(atCanvasLine line: Int) -> Bool {
+        let header = documentLine(forCanvasLine: line)
+        if canvasLineIsFolded(line) {
+            changeFolds { foldModel.removeFold(headerLine: header) }
+            return true
+        }
+        guard let syntax = foldSyntax, let baseDocument,
+              let region = try? StructureFoldScanner.region(startingAt: header, in: baseDocument, syntax: syntax) else {
+            return false
+        }
+        changeFolds {
+            foldModel.add(region.fold)
+            return true
+        }
+        return true
+    }
+
+    /// Folds the innermost structure around the caret: the caret line's own
+    /// structure, or the nearest enclosing one above it in the loaded lines.
+    func foldAtCaret() {
+        guard let syntax = foldSyntax, let baseDocument else { return }
+        let caretLine = lineForAbsoluteOffset(absoluteCaret)
+        let caretDocumentLine = documentLine(forCanvasLine: caretLine)
+        var line = caretLine
+        while line >= viewportLineOrigin, caretLine - line <= 2_000 {
+            if canvasLineIsFoldable(line), !canvasLineIsFolded(line) {
+                let header = documentLine(forCanvasLine: line)
+                if let region = try? StructureFoldScanner.region(startingAt: header, in: baseDocument, syntax: syntax),
+                   region.endLine >= caretDocumentLine {
+                    changeFolds {
+                        foldModel.add(region.fold)
+                        return true
+                    }
+                    return
+                }
+            }
+            line -= 1
+        }
+        NSSound.beep()
+    }
+
+    func unfoldAtCaret() {
+        let caretLine = lineForAbsoluteOffset(absoluteCaret)
+        if canvasLineIsFolded(caretLine) {
+            toggleFold(atCanvasLine: caretLine)
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    /// Folds every structure below the outermost one, so the top level reads
+    /// as a list; opening a fold shows its children folded in turn.
+    func foldAll() {
+        guard let syntax = foldSyntax, let baseDocument,
+              let regions = try? StructureFoldScanner.allRegions(in: baseDocument, syntax: syntax),
+              !regions.isEmpty else { return }
+        let nested = regions.filter { $0.depth > 0 }
+        let folds = (nested.isEmpty ? regions : nested).map(\.fold)
+        changeFolds {
+            foldModel.setFolds(folds)
+            return true
+        }
+    }
+
+    func unfoldAll() {
+        changeFolds {
+            guard !foldModel.isEmpty else { return false }
+            foldModel.removeAll()
+            return true
+        }
+    }
+
+    @objc fileprivate func handleFoldCommand(_ notification: Notification) {
+        guard matchesFoldCommandTarget(notification),
+              let rawValue = notification.object as? String,
+              let command = EditorFoldCommand(rawValue: rawValue),
+              foldSyntax != nil,
+              ensureCurrentViewportForInput() else { return }
+        switch command {
+        case .fold: foldAtCaret()
+        case .unfold: unfoldAtCaret()
+        case .foldAll: foldAll()
+        case .unfoldAll: unfoldAll()
+        }
+    }
+
+    @objc fileprivate func performFoldMenuCommand(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let command = EditorFoldCommand(rawValue: rawValue) else { return }
+        switch command {
+        case .fold: foldAtCaret()
+        case .unfold: unfoldAtCaret()
+        case .foldAll: foldAll()
+        case .unfoldAll: unfoldAll()
+        }
+    }
+
+    fileprivate func addFoldMenuItems(to menu: NSMenu) {
+        guard foldSyntax != nil else { return }
+        menu.addItem(.separator())
+        let items: [(String, EditorFoldCommand)] = [
+            (NSLocalizedString("Fold", comment: "Editor fold command"), .fold),
+            (NSLocalizedString("Unfold", comment: "Editor unfold command"), .unfold),
+            (NSLocalizedString("Fold All", comment: "Editor fold all command"), .foldAll),
+            (NSLocalizedString("Unfold All", comment: "Editor unfold all command"), .unfoldAll)
+        ]
+        for (title, command) in items {
+            let item = NSMenuItem(title: title, action: #selector(performFoldMenuCommand(_:)), keyEquivalent: "")
+            item.representedObject = command.rawValue
+            item.target = self
+            menu.addItem(item)
+        }
+    }
+
+    // MARK: Gutter and placeholder
+
+    private var foldControlRange: ClosedRange<CGFloat> {
+        (gutterWidth - foldControlAllowance - 2)...(gutterWidth + 2)
+    }
+
+    /// Clicking a fold control or a folded placeholder toggles that fold.
+    fileprivate func handleFoldClick(at point: NSPoint) -> Bool {
+        guard foldSyntax != nil else { return false }
+        let rows = visualRows()
+        if let placeholder = foldPlaceholderRects(rows: rows[...]).first(where: { $0.rect.insetBy(dx: -2, dy: -2).contains(point) }) {
+            return toggleFold(atCanvasLine: placeholder.line)
+        }
+        guard foldControlRange.contains(point.x),
+              let row = visualRow(closestToBaseline: point.y + editorFont.ascender - lineHeight / 2, in: rows),
+              canvasLineIsFoldable(row.logicalLine) else { return false }
+        toggleFold(atCanvasLine: row.logicalLine)
+        // A control that turned out to have nothing to hide still takes the click.
+        return true
+    }
+
+    private func foldPlaceholderRects(rows: ArraySlice<VisualRow>) -> [(line: Int, rect: NSRect)] {
+        guard !foldModel.isEmpty else { return [] }
+        var result: [(line: Int, rect: NSRect)] = []
+        var index = rows.startIndex
+        while index < rows.endIndex {
+            let row = rows[index]
+            let next = rows.index(after: index)
+            let isLastFragment = next == rows.endIndex || rows[next].logicalLine != row.logicalLine
+            if isLastFragment, canvasLineIsFolded(row.logicalLine) {
+                let width = CGFloat(CTLineGetTypographicBounds(row.fragment.line, nil, nil, nil))
+                let height = max(8, lineHeight - 6)
+                result.append((row.logicalLine, NSRect(
+                    x: gutterWidth + Geometry.gutterTextInset + width + 6,
+                    y: row.baseline - lineHeight + 4,
+                    width: max(22, editorFont.pointSize * 1.8),
+                    height: height
+                )))
+            }
+            index = next
+        }
+        return result
+    }
+
+    fileprivate func drawFoldDecorations(rows: ArraySlice<VisualRow>, dark: Bool) {
+        guard foldSyntax != nil else { return }
+        let textColor = NSColor(resolvedEditorTheme.text)
+        let size = min(9, max(6, editorFont.pointSize * 0.6))
+        let centerX = gutterWidth - foldControlAllowance / 2 - 1
+        for row in rows where row.isFirstFragment && canvasLineIsFoldable(row.logicalLine) {
+            let folded = canvasLineIsFolded(row.logicalLine)
+            let centerY = row.baseline - editorFont.ascender + lineHeight / 2 - 2
+            let path = NSBezierPath()
+            if folded {
+                path.move(to: NSPoint(x: centerX - size * 0.35, y: centerY - size / 2))
+                path.line(to: NSPoint(x: centerX + size * 0.45, y: centerY))
+                path.line(to: NSPoint(x: centerX - size * 0.35, y: centerY + size / 2))
+            } else {
+                path.move(to: NSPoint(x: centerX - size / 2, y: centerY - size * 0.35))
+                path.line(to: NSPoint(x: centerX + size / 2, y: centerY - size * 0.35))
+                path.line(to: NSPoint(x: centerX, y: centerY + size * 0.45))
+            }
+            path.close()
+            textColor.withAlphaComponent(folded ? 0.8 : 0.35).setFill()
+            path.fill()
+        }
+        for placeholder in foldPlaceholderRects(rows: rows) {
+            let pill = NSBezierPath(roundedRect: placeholder.rect, xRadius: 4, yRadius: 4)
+            textColor.withAlphaComponent(dark ? 0.16 : 0.1).setFill()
+            pill.fill()
+            textColor.withAlphaComponent(0.3).setStroke()
+            pill.lineWidth = 0.75
+            pill.stroke()
+            let label = "⋯" as NSString
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: editorFont,
+                .foregroundColor: textColor.withAlphaComponent(0.75)
+            ]
+            let labelSize = label.size(withAttributes: attributes)
+            label.draw(at: NSPoint(
+                x: placeholder.rect.midX - labelSize.width / 2,
+                y: placeholder.rect.midY - labelSize.height / 2
+            ), withAttributes: attributes)
+        }
+    }
+
+    private func matchesFoldCommandTarget(_ notification: Notification) -> Bool {
+        if let requestedWindow = notification.userInfo?[EditorCommandUserInfo.windowNumber] as? Int,
+           window?.windowNumber != requestedWindow {
+            return false
+        }
+        if let requestedID = notification.userInfo?[EditorCommandUserInfo.documentID] as? String {
+            return requestedID == documentIdentifier
+        }
+        return Self.activeCanvas(in: window).map { $0 === self } ?? true
     }
 }
 #endif

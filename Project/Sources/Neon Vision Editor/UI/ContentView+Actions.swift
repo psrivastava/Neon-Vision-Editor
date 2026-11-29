@@ -314,9 +314,11 @@ extension ContentView {
             showGoToLine = true
         case .goToSymbol:
             goToSymbolQuery = ""
+            goToSymbolItems = documentSymbols
             showGoToSymbol = true
         case .quickOpen:
             quickSwitcherQuery = ""
+            quickSwitcherRecentFilesCache.invalidate()
             showQuickSwitcher = true
         case .toggleSidebar: toggleSidebarFromToolbar()
         case .toggleProjectSidebar: toggleProjectSidebarFromToolbar()
@@ -606,6 +608,7 @@ extension ContentView {
         case "sql": return "sql"
         case "markdown": return "md"
         case "typst": return "typ"
+        case "meierscript": return "meierscript"
         case "tex": return "tex"
         case "graphql": return "graphql"
         case "proto": return "proto"

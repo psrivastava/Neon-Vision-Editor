@@ -59,7 +59,7 @@ struct NeonSettingsView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
-#if os(visionOS)
+#if os(iOS) || os(visionOS)
     @Environment(\.dismiss) private var dismiss
 #endif
     @AppStorage(SettingsPreferenceKey.editorFontName) private var editorFontName: String = ""
@@ -143,6 +143,8 @@ struct NeonSettingsView: View {
     @AppStorage("EditorVimModeEnabled") private var vimModeEnabled: Bool = false
     @AppStorage("EditorVimInterceptionEnabled") private var vimInterceptionEnabled: Bool = false
     @AppStorage("SettingsProjectNavigatorPlacement") private var projectNavigatorPlacementRaw: String = ContentView.ProjectNavigatorPlacement.trailing.rawValue
+    @AppStorage("SettingsTOCSidebarPlacement") private var tocSidebarPlacementRaw: String = ContentView.ProjectNavigatorPlacement.leading.rawValue
+    @AppStorage(SidebarView.fontSizePreferenceKey) private var tocSidebarFontSize: Double = SidebarView.defaultFontSize
     @AppStorage("SettingsProjectSidebarDisclosureSymbolStyle") private var projectSidebarDisclosureSymbolStyleRaw: String = "chevron"
     @AppStorage("SettingsPerformancePreset") private var performancePresetRaw: String = ContentView.PerformancePreset.balanced.rawValue
     @AppStorage("SettingsLargeFileSyntaxHighlighting") private var largeFileSyntaxHighlightingRaw: String = "minimal"
@@ -173,8 +175,15 @@ struct NeonSettingsView: View {
     @AppStorage("SettingsCompletionEnabled") private var completionEnabled: Bool = false
     @AppStorage("SettingsCompletionFromDocument") private var completionFromDocument: Bool = false
     @AppStorage("SettingsCompletionFromSyntax") private var completionFromSyntax: Bool = false
+#if os(macOS)
+    @AppStorage(SystemWordCompletion.enabledDefaultsKey) private var systemWordCompletionEnabled: Bool = false
+    @AppStorage(CompletionHeuristics.vocabularyCompletionDefaultsKey) private var vocabularyCompletionEnabled: Bool = true
+    @AppStorage(CompletionHeuristics.returnAcceptsCompletionDefaultsKey) private var returnAcceptsCompletion: Bool = false
+#endif
     @AppStorage("SelectedAIModel") private var selectedAIModelRaw: String = AIModel.appleIntelligence.rawValue
     @AppStorage("OpenCodeGoModelID") private var openCodeGoModelID: String = OpenCodeGoConfig.defaultModel
+    @AppStorage("CheaperInferenceModelID") private var cheaperInferenceModelID: String = CheaperInferenceConfig.defaultModel
+    @AppStorage(APIRouteConfig.modelDefaultsKey) private var apiRouteModelID: String = APIRouteConfig.defaultModel
 #if os(macOS)
     @State private var settingsActiveTab: String
 #else
@@ -190,6 +199,8 @@ struct NeonSettingsView: View {
     @State private var geminiAPIToken: String = ""
     @State private var anthropicAPIToken: String = ""
     @State private var openCodeGoAPIToken: String = ""
+    @State private var cheaperInferenceAPIToken: String = ""
+    @State private var apiRouteAPIToken: String = ""
     @State private var customProviderAPIToken: String = ""
     @State private var typeSafeAPIToken: String = ""
     @AppStorage(JevContextRankingConfig.enabledDefaultsKey) private var jevContextRankingEnabled = false
@@ -209,6 +220,9 @@ struct NeonSettingsView: View {
     @State private var showRemoteConnectSheet: Bool = false
     @State private var showRemoteAttachSheet: Bool = false
     @State private var availableEditorFonts: [String] = []
+#if os(iOS)
+    @State private var showsSystemFontPicker = false
+#endif
     @State private var moreSectionTab: String = "support"
     @State private var editorSectionTab: String = "basics"
 #if os(macOS)
@@ -1359,6 +1373,14 @@ struct NeonSettingsView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
 #if os(iOS)
+        // Swiping the sheet down is not the only way out: on iPhone Duo's
+        // outer display the settings tabs move into a vertical bar and the
+        // sheet offers no other visible way to close it.
+        .overlay(alignment: .topTrailing) {
+            settingsCloseButton
+                .padding(.top, UI.space12)
+                .padding(.trailing, UI.space12)
+        }
         .background(
             SettingsKeyboardShortcutBridge(
                 onMoveToPreviousTab: { moveSettingsTabSelection(by: -1) },
@@ -1580,6 +1602,8 @@ struct NeonSettingsView: View {
         if geminiAPIToken.isEmpty { geminiAPIToken = SecureTokenStore.token(for: .gemini) }
         if anthropicAPIToken.isEmpty { anthropicAPIToken = SecureTokenStore.token(for: .anthropic) }
         if openCodeGoAPIToken.isEmpty { openCodeGoAPIToken = SecureTokenStore.token(for: .openCodeGo) }
+        if cheaperInferenceAPIToken.isEmpty { cheaperInferenceAPIToken = SecureTokenStore.token(for: .cheaperInference) }
+        if apiRouteAPIToken.isEmpty { apiRouteAPIToken = SecureTokenStore.token(for: .apiRoute) }
         if customProviderAPIToken.isEmpty { customProviderAPIToken = SecureTokenStore.token(for: .customProvider) }
         if typeSafeAPIToken.isEmpty { typeSafeAPIToken = SecureTokenStore.token(for: .typeSafe) }
     }
@@ -2455,14 +2479,37 @@ struct NeonSettingsView: View {
             iOSToggleRow(LocalizedStringKey(localized("Use System Font")), isOn: $useSystemFont)
 
             iOSLabeledRow(LocalizedStringKey(localized("Font"))) {
-                Picker("", selection: selectedFontBinding) {
-                    Text(localized("System")).tag(systemFontSentinel)
-                    ForEach(availableEditorFonts, id: \.self) { fontName in
-                        Text(fontName).tag(fontName)
+                HStack(spacing: UI.space8) {
+                    Picker("", selection: selectedFontBinding) {
+                        Text(localized("System")).tag(systemFontSentinel)
+                        ForEach(availableEditorFonts, id: \.self) { fontName in
+                            Text(fontName).tag(fontName)
+                        }
                     }
+                    .neonSettingsDropdown(maxWidth: .infinity)
+                    .accessibilityLabel(localized("Font"))
+#if os(iOS)
+                    // The system font picker groups fonts by family, previews
+                    // them and has search, which the plain list of PostScript
+                    // names cannot offer.
+                    Button(localized("Choose…")) {
+                        showsSystemFontPicker = true
+                    }
+                    .buttonStyle(.borderless)
+                    .fixedSize()
+                    .sheet(isPresented: $showsSystemFontPicker) {
+                        SystemEditorFontPicker(
+                            selectedPostScriptName: useSystemFont ? "" : editorFontName,
+                            onPick: { postScriptName in
+                                selectPickedEditorFont(postScriptName)
+                                showsSystemFontPicker = false
+                            },
+                            onCancel: { showsSystemFontPicker = false }
+                        )
+                        .ignoresSafeArea()
+                    }
+#endif
                 }
-                .neonSettingsDropdown(maxWidth: .infinity)
-                .accessibilityLabel(localized("Font"))
             }
 
             iOSLabeledRow(LocalizedStringKey(localized("Font Size"))) {
@@ -3227,7 +3274,14 @@ struct NeonSettingsView: View {
             if !selectedEditorFont.isEmpty && !names.contains(selectedEditorFont) {
                 names.insert(selectedEditorFont, at: 0)
             }
+            let discoveredNames = names
             DispatchQueue.main.async {
+                var names = discoveredNames
+                // A font chosen while the list was loading (for example in
+                // the system font picker) stays in the list.
+                if !useSystemFont, !editorFontName.isEmpty, !names.contains(editorFontName) {
+                    names.insert(editorFontName, at: 0)
+                }
                 Self.cachedEditorFonts = names
                 availableEditorFonts = names
                 syncSelectedFontValue()
@@ -3306,6 +3360,25 @@ struct NeonSettingsView: View {
     }
 #endif
 
+#if os(iOS)
+    /// Uses a font chosen in the system font picker as the editor font and
+    /// adds it to the font list when the list does not have it yet.
+    private func selectPickedEditorFont(_ postScriptName: String) {
+        guard !postScriptName.isEmpty else { return }
+        if !availableEditorFonts.contains(postScriptName) {
+            availableEditorFonts.insert(postScriptName, at: 0)
+        }
+        if !Self.cachedEditorFonts.isEmpty, !Self.cachedEditorFonts.contains(postScriptName) {
+            Self.cachedEditorFonts.insert(postScriptName, at: 0)
+        }
+        // Store the name first, so the previous font name never becomes
+        // active on its own when system-font mode turns off.
+        editorFontName = postScriptName
+        useSystemFont = false
+        syncSelectedFontValue()
+    }
+#endif
+
     private func syncSelectedFontValue() {
         if useSystemFont || editorFontName.isEmpty {
             selectedFontValue = systemFontSentinel
@@ -3361,7 +3434,9 @@ struct NeonSettingsView: View {
                     editorBehaviorSettings
                 } else {
 #if os(macOS)
-                    if editorSectionTab == "markdownPreview" {
+                    if editorSectionTab == "completion" {
+                        editorCompletionSettings
+                    } else if editorSectionTab == "markdownPreview" {
                         markdownProjectPreviewSettingsCard
                     } else {
                         editorStatusBarSettings
@@ -3383,6 +3458,7 @@ struct NeonSettingsView: View {
                 Text("Basics").tag("basics")
                 Text("Behavior").tag("behavior")
 #if os(macOS)
+                Text("Completion").tag("completion")
                 Text("Layout & Status").tag("statusBar")
                 Text("Markdown Preview").tag("markdownPreview")
 #endif
@@ -3471,6 +3547,8 @@ struct NeonSettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
+                tocSidebarFontSizeStepper
+
                 iOSLabeledRow(LocalizedStringKey(localized("Disclosure Icon"))) {
                     Picker("", selection: $projectSidebarDisclosureSymbolStyleRaw) {
                         ForEach(ProjectSidebarDisclosureSymbolStyleOption.allCases) { style in
@@ -3527,6 +3605,13 @@ struct NeonSettingsView: View {
             .padding(UI.groupPadding)
         }
 #endif
+    }
+
+    /// Text size of the table of contents sidebar, separate from the project navigator (#1086).
+    private var tocSidebarFontSizeStepper: some View {
+        Stepper(value: $tocSidebarFontSize, in: SidebarView.fontSizeRange, step: 1) {
+            Text(localized("Table of Contents Text Size: %lld", Int64(tocSidebarFontSize.rounded())))
+        }
     }
 
     private var statusBarSettingsContent: some View {
@@ -3596,6 +3681,14 @@ struct NeonSettingsView: View {
                         Text("Right").tag(ContentView.ProjectNavigatorPlacement.trailing.rawValue)
                     }
                     .pickerStyle(.segmented)
+
+                    Picker("Table of Contents Position", selection: $tocSidebarPlacementRaw) {
+                        Text("Left").tag(ContentView.ProjectNavigatorPlacement.leading.rawValue)
+                        Text("Right").tag(ContentView.ProjectNavigatorPlacement.trailing.rawValue)
+                    }
+                    .pickerStyle(.segmented)
+
+                    tocSidebarFontSizeStepper
 
                     HStack(alignment: .center, spacing: UI.space12) {
                         Text(localized("Disclosure Icon"))
@@ -3756,6 +3849,7 @@ struct NeonSettingsView: View {
                     Text("Balanced keeps default behavior. Large Files and Battery enter performance mode earlier.")
                         .font(Typography.footnote)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     // FORK: syntax-engine toggle (regex vs tree-sitter).
                     Text("Syntax Highlighting Engine")
@@ -3790,15 +3884,19 @@ struct NeonSettingsView: View {
                     Text("Minimal colors only visible JSON lines plus a small buffer using a strict work budget.")
                         .font(Typography.footnote)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("Automatic avoids expensive full-document coloring for likely generated or minified files; Full is an explicit override.")
                         .font(Typography.footnote)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("Large File Mode remains editable. Responsive defers costly loading, layout, and syntax work; Plain Text also turns off syntax coloring, previews, and the minimap.")
                         .font(Typography.footnote)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("Files at 100 MB or more open as a read-only 4 MB partial preview so the complete file is never copied into memory.")
                         .font(Typography.footnote)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -3826,20 +3924,9 @@ struct NeonSettingsView: View {
                     )
                     .font(Typography.footnote)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     Toggle("Trim Trailing Whitespace", isOn: $trimTrailingWhitespace)
                     Toggle("Trim Edges for Syntax Detection", isOn: $trimWhitespaceForSyntaxDetection)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .leading, spacing: UI.space10) {
-                    Text("Completion")
-                        .font(Typography.sectionHeadline)
-                    Toggle("Enable Completion", isOn: $completionEnabled)
-                    Toggle("Include Words in Document", isOn: $completionFromDocument)
-                    Toggle("Include Syntax Keywords", isOn: $completionFromSyntax)
-                    Text("For lower latency on large files, keep only one completion source enabled.")
-                        .font(Typography.footnote)
-                        .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -3848,6 +3935,41 @@ struct NeonSettingsView: View {
         }
 #endif
     }
+
+#if os(macOS)
+    // Completion has its own section so Behavior stays short enough for the
+    // native Settings window on small displays (#898).
+    private var editorCompletionSettings: some View {
+        GroupBox("Completion") {
+            VStack(alignment: .leading, spacing: UI.space10) {
+                Toggle("Enable Completion", isOn: $completionEnabled)
+                Toggle("Include Words in Document", isOn: $completionFromDocument)
+                Toggle("Include Syntax Keywords", isOn: $completionFromSyntax)
+                Text("For lower latency on large files, keep only one completion source enabled.")
+                    .font(Typography.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Suggest MeierScript Keywords and Built-ins", isOn: $vocabularyCompletionEnabled)
+                Text("Lists matching MeierScript keywords, built-in functions and names from the document while you type, without an AI provider.")
+                    .font(Typography.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Suggest Words from System Dictionary", isOn: $systemWordCompletionEnabled)
+                Text("In plain text and Markdown, suggests words from the macOS dictionary and your Text Replacements. Press Tab or Right Arrow to accept.")
+                    .font(Typography.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("Accept Suggestions with Return", isOn: $returnAcceptsCompletion)
+                Text("Like Xcode, Return inserts the selected suggestion from the list. When off, Return accepts only a suggestion you chose with the arrow keys.")
+                    .font(Typography.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(UI.groupPadding)
+        }
+    }
+#endif
 
     // MARK: - Template Settings
 
@@ -5798,6 +5920,8 @@ struct NeonSettingsView: View {
                     Text("Gemini").tag(AIModel.gemini)
                     Text("Anthropic").tag(AIModel.anthropic)
                     Text("OpenCode Go").tag(AIModel.openCodeGo)
+                    Text("Cheaper Inference").tag(AIModel.cheaperInference)
+                    Text("API Route").tag(AIModel.apiRoute)
                     Text("Custom (OpenAI-compatible)").tag(AIModel.customProvider)
                 }
                 .neonSettingsDropdown(maxWidth: .infinity)
@@ -5828,6 +5952,10 @@ struct NeonSettingsView: View {
                     aiKeyRow(title: "Anthropic", placeholder: "sk-ant-…", value: $anthropicAPIToken, provider: .anthropic)
                     aiKeyRow(title: "OpenCode Go", placeholder: "sk-…", value: $openCodeGoAPIToken, provider: .openCodeGo)
                     aiTextRow(title: "OpenCode Model", placeholder: OpenCodeGoConfig.defaultModel, value: $openCodeGoModelID)
+                    aiKeyRow(title: "Cheaper Inference", placeholder: "ci_live_…", value: $cheaperInferenceAPIToken, provider: .cheaperInference)
+                    aiTextRow(title: "Cheaper Inference Model", placeholder: CheaperInferenceConfig.defaultModel, value: $cheaperInferenceModelID)
+                    aiKeyRow(title: "API Route", placeholder: "API key", value: $apiRouteAPIToken, provider: .apiRoute)
+                    aiTextRow(title: "API Route Model", placeholder: APIRouteConfig.defaultModel, value: $apiRouteModelID)
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
             }
@@ -5859,6 +5987,8 @@ struct NeonSettingsView: View {
                             Text("Gemini").tag(AIModel.gemini)
                             Text("Anthropic").tag(AIModel.anthropic)
                             Text("OpenCode Go").tag(AIModel.openCodeGo)
+                            Text("Cheaper Inference").tag(AIModel.cheaperInference)
+                            Text("API Route").tag(AIModel.apiRoute)
                             Text("Custom (OpenAI-compatible)").tag(AIModel.customProvider)
                         }
                         .neonSettingsDropdown(maxWidth: 260)
@@ -5895,6 +6025,10 @@ struct NeonSettingsView: View {
                         aiKeyRow(title: "Anthropic", placeholder: "sk-ant-…", value: $anthropicAPIToken, provider: .anthropic)
                         aiKeyRow(title: "OpenCode Go", placeholder: "sk-…", value: $openCodeGoAPIToken, provider: .openCodeGo)
                         aiTextRow(title: "OpenCode Model", placeholder: OpenCodeGoConfig.defaultModel, value: $openCodeGoModelID)
+                        aiKeyRow(title: "Cheaper Inference", placeholder: "ci_live_…", value: $cheaperInferenceAPIToken, provider: .cheaperInference)
+                        aiTextRow(title: "Cheaper Inference Model", placeholder: CheaperInferenceConfig.defaultModel, value: $cheaperInferenceModelID)
+                        aiKeyRow(title: "API Route", placeholder: "API key", value: $apiRouteAPIToken, provider: .apiRoute)
+                        aiTextRow(title: "API Route Model", placeholder: APIRouteConfig.defaultModel, value: $apiRouteModelID)
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(UI.groupPadding)
@@ -6708,7 +6842,8 @@ struct NeonSettingsView: View {
         // A macOS Settings scene uses the selected pane's intrinsic content size.
         // Keeping the pane out of a ScrollView lets the system resize the window
         // immediately, matching Apple's standard multi-pane Settings behavior.
-        return page
+        // Only a pane taller than the screen area above the Dock scrolls.
+        return MacSettingsPaneHeightLimit { page }
         .background(settingsContainerBackground)
 #else
         return ScrollView {
@@ -6733,7 +6868,7 @@ struct NeonSettingsView: View {
 #endif
     }
 
-#if os(visionOS)
+#if os(iOS) || os(visionOS)
     private var settingsCloseButton: some View {
         Button {
             dismiss()
@@ -6742,7 +6877,12 @@ struct NeonSettingsView: View {
                 .font(.subheadline.weight(.semibold))
                 .frame(width: 30, height: 30)
         }
+#if os(visionOS)
         .buttonStyle(.borderedProminent)
+#else
+        .buttonStyle(.bordered)
+        .keyboardShortcut(.cancelAction)
+#endif
         .buttonBorderShape(.circle)
         .accessibilityLabel("Close Settings")
     }
@@ -7067,6 +7207,7 @@ struct NeonSettingsView: View {
         case "ipynb": return "Jupyter Notebook"
         case "tex": return "TeX"
         case "typst": return "Typst"
+        case "meierscript": return "MeierScript"
         case "html": return "HTML"
         case "expressionengine": return "ExpressionEngine"
         case "css": return "CSS"
@@ -7340,6 +7481,67 @@ private struct CustomProviderConnectionControls: View {
 }
 
 #if os(iOS)
+// MARK: - System Font Picker
+
+/// The system font picker with every face listed. It reports the PostScript
+/// name of the chosen face, which the editor resolves with `UIFont(name:size:)`.
+struct SystemEditorFontPicker: UIViewControllerRepresentable {
+    let selectedPostScriptName: String
+    let onPick: (String) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIFontPickerViewController {
+        let configuration = UIFontPickerViewController.Configuration()
+        configuration.includeFaces = true
+        let picker = UIFontPickerViewController(configuration: configuration)
+        picker.delegate = context.coordinator
+        if !selectedPostScriptName.isEmpty,
+           UIFont(name: selectedPostScriptName, size: 12) != nil {
+            picker.selectedFontDescriptor = UIFontDescriptor(name: selectedPostScriptName, size: 0)
+        }
+        return picker
+    }
+
+    func updateUIViewController(_ picker: UIFontPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+        context.coordinator.onCancel = onCancel
+    }
+
+    /// The PostScript name of the face a descriptor from the picker names,
+    /// or nil when no installed font matches it.
+    static func postScriptName(for descriptor: UIFontDescriptor?) -> String? {
+        guard let descriptor else { return nil }
+        let name = UIFont(descriptor: descriptor, size: 12).fontName
+        return name.isEmpty ? nil : name
+    }
+
+    final class Coordinator: NSObject, UIFontPickerViewControllerDelegate {
+        var onPick: (String) -> Void
+        var onCancel: () -> Void
+
+        init(onPick: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func fontPickerViewControllerDidPickFont(_ viewController: UIFontPickerViewController) {
+            guard let name = SystemEditorFontPicker.postScriptName(for: viewController.selectedFontDescriptor) else {
+                onCancel()
+                return
+            }
+            onPick(name)
+        }
+
+        func fontPickerViewControllerDidCancel(_ viewController: UIFontPickerViewController) {
+            onCancel()
+        }
+    }
+}
+
 // MARK: - iPad Keyboard Shortcut Bridge
 
 // Hidden responder used only to expose Command-Arrow tab switching on iPad hardware keyboards.
@@ -7466,6 +7668,133 @@ private enum DefaultFileAssociation {
         NSWorkspace.shared.urlForApplication(toOpen: contentType)?
             .standardizedFileURL
             .resolvingSymlinksInPath()
+    }
+}
+
+// MARK: - macOS Settings Pane Height Limit
+
+// The native Settings window takes the selected pane's full intrinsic height.
+// A pane taller than the visible screen pushed its bottom controls behind the
+// Dock and compressed its text (#714, #898). Panes that fit keep the native
+// unscrolled layout; a taller pane scrolls inside the visible screen height.
+@MainActor
+struct MacSettingsPaneHeightLimit<Content: View>: View {
+    // Room for the Settings title bar and preference toolbar above the pane.
+    nonisolated static var windowChromeAllowance: CGFloat { 100 }
+    nonisolated static var minimumPaneHeight: CGFloat { 320 }
+
+    let content: Content
+    @State private var contentHeight: CGFloat = 0
+    @State private var visibleScreenHeight: CGFloat? = NSScreen.main?.visibleFrame.height
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    nonisolated static func maximumPaneHeight(visibleScreenHeight: CGFloat?) -> CGFloat {
+        guard let visibleScreenHeight else { return .greatestFiniteMagnitude }
+        return max(visibleScreenHeight - windowChromeAllowance, minimumPaneHeight)
+    }
+
+    nonisolated static func needsScrolling(contentHeight: CGFloat, maximumPaneHeight: CGFloat) -> Bool {
+        contentHeight > maximumPaneHeight + 0.5
+    }
+
+    var body: some View {
+        let maximumHeight = Self.maximumPaneHeight(visibleScreenHeight: visibleScreenHeight)
+        Group {
+            if Self.needsScrolling(contentHeight: contentHeight, maximumPaneHeight: maximumHeight) {
+                ScrollView(.vertical) {
+                    measuredContent
+                }
+                .scrollIndicators(.automatic)
+                .frame(height: maximumHeight)
+            } else {
+                measuredContent
+            }
+        }
+        .background(
+            SettingsWindowScreenReader { height in
+                if visibleScreenHeight != height {
+                    visibleScreenHeight = height
+                }
+            }
+        )
+    }
+
+    // Measure the pane at its ideal height so a clamped window cannot
+    // compress it and hide the overflow.
+    private var measuredContent: some View {
+        content
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                contentHeight = height
+            }
+    }
+}
+
+// Reports the visible height of the screen that holds the Settings window, and
+// again when the window moves to another display or the screen layout changes.
+@MainActor
+private struct SettingsWindowScreenReader: NSViewRepresentable {
+    let onChange: (CGFloat?) -> Void
+
+    func makeNSView(context: Context) -> SettingsWindowScreenTrackingView {
+        let view = SettingsWindowScreenTrackingView(frame: .zero)
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ nsView: SettingsWindowScreenTrackingView, context: Context) {
+        nsView.onChange = onChange
+    }
+}
+
+@MainActor
+private final class SettingsWindowScreenTrackingView: NSView {
+    var onChange: ((CGFloat?) -> Void)?
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+    deinit {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        observers.removeAll()
+        guard let window else { return }
+        let subscriptions: [(name: Notification.Name, object: AnyObject?)] = [
+            (NSWindow.didChangeScreenNotification, window),
+            (NSApplication.didChangeScreenParametersNotification, nil)
+        ]
+        for subscription in subscriptions {
+            let observer = NotificationCenter.default.addObserver(
+                forName: subscription.name,
+                object: subscription.object,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.reportScreen()
+                }
+            }
+            observers.append(observer)
+        }
+        // Defer the first report so it does not mutate SwiftUI state during layout.
+        Task { @MainActor [weak self] in
+            self?.reportScreen()
+        }
+    }
+
+    private func reportScreen() {
+        guard let screen = window?.screen ?? NSScreen.main else { return }
+        onChange?(screen.visibleFrame.height)
     }
 }
 
