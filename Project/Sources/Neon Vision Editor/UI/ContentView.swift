@@ -878,6 +878,22 @@ struct ContentView: View {
     @AppStorage("SettingsPreviewBottomHeight") var previewBottomHeight: Double = 300
     @State var previewBottomResizeStartHeight: CGFloat? = nil
     @State var isPreviewBottomResizeHandleHovered: Bool = false
+    /// FORK: Markdown preview zoom. 1.0 = 100% (CSS pageZoom). Clamped at use
+    /// time to [markdownPreviewZoomMin, markdownPreviewZoomMax]. Driven by
+    /// toolbar buttons, Cmd+scroll, and trackpad pinch.
+    @AppStorage("ForkMarkdownPreviewZoom") var markdownPreviewZoom: Double = 1.0
+    var markdownPreviewZoomMin: Double { 0.5 }
+    var markdownPreviewZoomMax: Double { 3.0 }
+    var markdownPreviewZoomClamped: Double {
+        min(max(markdownPreviewZoom, markdownPreviewZoomMin), markdownPreviewZoomMax)
+    }
+    func setMarkdownPreviewZoom(_ value: Double) {
+        markdownPreviewZoom = min(max(value, markdownPreviewZoomMin), markdownPreviewZoomMax)
+    }
+    func bumpMarkdownPreviewZoom(by delta: Double) {
+        setMarkdownPreviewZoom(markdownPreviewZoomClamped + delta)
+    }
+    func resetMarkdownPreviewZoom() { markdownPreviewZoom = 1.0 }
 #endif
 #if os(iOS) || os(visionOS)
     @State private var previousKeyboardAccessoryVisibility: Bool? = nil

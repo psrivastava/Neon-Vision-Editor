@@ -951,14 +951,17 @@ extension ContentView {
     }
 
     private func forkMacTabPillFill(isSelected: Bool, isPrevious: Bool) -> AnyShapeStyle {
-        if isSelected { return AnyShapeStyle(editorSurfaceBackgroundStyle) }
-        if isPrevious { return AnyShapeStyle(Color.accentColor.opacity(0.09)) }
+        // Current = blue tint; previous = orange tint; others = clear.
+        // Fixed hues (not accentColor) so the pair reads as a stable two-tone
+        // regardless of the user's system accent.
+        if isSelected { return AnyShapeStyle(Color.blue.opacity(0.18)) }
+        if isPrevious { return AnyShapeStyle(Color.orange.opacity(0.14)) }
         return AnyShapeStyle(Color.clear)
     }
 
     private func forkMacTabPillForeground(isSelected: Bool, isPrevious: Bool) -> AnyShapeStyle {
-        if isSelected { return AnyShapeStyle(HierarchicalShapeStyle.primary) }
-        if isPrevious { return AnyShapeStyle(Color.accentColor.opacity(0.9)) }
+        if isSelected { return AnyShapeStyle(Color.blue) }
+        if isPrevious { return AnyShapeStyle(Color.orange) }
         return AnyShapeStyle(HierarchicalShapeStyle.secondary)
     }
 #endif

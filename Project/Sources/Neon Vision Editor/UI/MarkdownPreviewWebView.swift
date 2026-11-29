@@ -19,6 +19,11 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
     var allowsContentJavaScript: Bool = false
     var documentID: UUID?
     var synchronizedScrollFraction: CGFloat? = nil
+    /// FORK: pageZoom-based zoom level. 1.0 = native. Clamped by caller.
+    var zoom: CGFloat = 1.0
+    /// FORK: callback invoked when a pinch gesture or Cmd+scroll produces a
+    /// new zoom level. The caller clamps and persists it.
+    var onZoomChange: ((CGFloat) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -42,6 +47,13 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
         context.coordinator.lastBaseURL = baseURL
         context.coordinator.documentID = documentID
         context.coordinator.updateSynchronizedScroll(webView: webView, fraction: synchronizedScrollFraction)
+        webView.pageZoom = zoom
+        if let zoomView = webView as? NVEMarkdownPreviewZoomWebView {
+            zoomView.currentZoom = zoom
+            zoomView.minZoom = 0.5
+            zoomView.maxZoom = 3.0
+            zoomView.onZoomChange = onZoomChange
+        }
         return webView
     }
 
@@ -53,6 +65,11 @@ struct MarkdownPreviewWebView: NSViewRepresentable {
         applyMacOverlayScrollerStyle(in: webView)
         context.coordinator.documentID = documentID
         context.coordinator.updateSynchronizedScroll(webView: webView, fraction: synchronizedScrollFraction)
+        if abs(webView.pageZoom - zoom) > 0.001 { webView.pageZoom = zoom }
+        if let zoomView = webView as? NVEMarkdownPreviewZoomWebView {
+            zoomView.currentZoom = zoom
+            zoomView.onZoomChange = onZoomChange
+        }
         guard documentChanged || policyChanged || context.coordinator.lastHTML != html || context.coordinator.lastBaseURL != baseURL else { return }
         context.coordinator.scheduleReloadPreservingScroll(webView: webView, html: html, baseURL: baseURL)
         context.coordinator.lastHTML = html
@@ -421,7 +438,14 @@ private func makeConfiguredWebView(
 #if os(macOS)
     configuration.userContentController.addUserScript(makeMacPreviewOverlayScrollerUserScript())
 #endif
+#if os(macOS)
+    let webView = NVEMarkdownPreviewZoomWebView(frame: .zero, configuration: configuration)
+    // We handle pinch/zoom via pageZoom so the toolbar, Cmd+scroll, and
+    // trackpad pinch all drive one unified zoom state.
+    webView.allowsMagnification = false
+#else
     let webView = WKWebView(frame: .zero, configuration: configuration)
+#endif
 #if os(macOS)
     webView.setValue(false, forKey: "drawsBackground")
     applyMacOverlayScrollerStyle(in: webView)
@@ -497,3 +521,53 @@ private func openExternalPreviewURL(_ url: URL) {
     UIApplication.shared.open(url)
 #endif
 }
+
+#if os(macOS)
+/// FORK: WKWebView subclass that routes trackpad pinch and Cmd+scroll into a
+/// SwiftUI-driven zoom state. `allowsMagnification` is disabled on this view
+/// so pinch here produces a unified pageZoom change rather than a separate
+/// view-level magnification that would fight the toolbar controls.
+final class NVEMarkdownPreviewZoomWebView: WKWebView {
+    var onZoomChange: ((CGFloat) -> Void)?
+    var currentZoom: CGFloat = 1.0
+    var minZoom: CGFloat = 0.5
+    var maxZoom: CGFloat = 3.0
+    /// Points-per-step for Cmd+scroll. Larger = less sensitive.
+    private let scrollZoomPointsPerStep: CGFloat = 60
+
+    override func scrollWheel(with event: NSEvent) {
+        guard event.modifierFlags.contains(.command), let onZoomChange else {
+            super.scrollWheel(with: event)
+            return
+        }
+        // Cmd+wheel/trackpad-pan ⇒ zoom. Positive deltaY (scroll up / two
+        // fingers up) grows the preview; negative shrinks it. Mouse wheels
+        // give large discrete deltas; precise trackpads give small continuous
+        // ones. The divisor normalises both to a smooth rate.
+        let dy = event.scrollingDeltaY
+        guard abs(dy) > 0.01 else { return }
+        let step = dy / scrollZoomPointsPerStep * 0.5
+        let proposed = currentZoom + step
+        let clamped = min(max(proposed, minZoom), maxZoom)
+        if abs(clamped - currentZoom) > 0.001 {
+            currentZoom = clamped
+            onZoomChange(clamped)
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard let onZoomChange else {
+            super.magnify(with: event)
+            return
+        }
+        // event.magnification is a per-event delta (phase-accumulated). Apply
+        // multiplicatively so a steady pinch rate feels linear in perception.
+        let proposed = currentZoom * (1 + event.magnification)
+        let clamped = min(max(proposed, minZoom), maxZoom)
+        if abs(clamped - currentZoom) > 0.001 {
+            currentZoom = clamped
+            onZoomChange(clamped)
+        }
+    }
+}
+#endif

@@ -83,6 +83,7 @@ extension ContentView {
             onClose: closeMarkdownPreview
         ) {
 #if os(macOS)
+            markdownPreviewZoomControls
             markdownPreviewPaneActionsMenu
 #elseif canImport(UIKit)
             if usesRegularIOSLayout {
@@ -100,6 +101,56 @@ extension ContentView {
 #endif
         }
     }
+
+#if os(macOS)
+    /// FORK: zoom cluster for the markdown preview toolbar.
+    /// Reset is only rendered when the current zoom deviates from 100%.
+    @ViewBuilder
+    private var markdownPreviewZoomControls: some View {
+        let zoom = markdownPreviewZoomClamped
+        let isDefault = abs(zoom - 1.0) < 0.001
+        HStack(spacing: 4) {
+            Button {
+                bumpMarkdownPreviewZoom(by: -0.1)
+            } label: {
+                Image(systemName: "minus.magnifyingglass")
+            }
+            .buttonStyle(.plain)
+            .disabled(zoom <= markdownPreviewZoomMin + 0.001)
+            .help("Zoom Out")
+            .accessibilityLabel("Zoom Out")
+
+            Text("\(Int((zoom * 100).rounded()))%")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 36)
+                .monospacedDigit()
+
+            Button {
+                bumpMarkdownPreviewZoom(by: 0.1)
+            } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .buttonStyle(.plain)
+            .disabled(zoom >= markdownPreviewZoomMax - 0.001)
+            .help("Zoom In")
+            .accessibilityLabel("Zoom In")
+
+            if !isDefault {
+                Button {
+                    resetMarkdownPreviewZoom()
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                }
+                .buttonStyle(.plain)
+                .help("Reset Zoom")
+                .accessibilityLabel("Reset Zoom to 100%")
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.12), value: isDefault)
+    }
+#endif
 
     private var markdownPreviewPaneActionsMenu: some View {
         Menu {
@@ -255,20 +306,33 @@ extension ContentView {
     @ViewBuilder
     private var markdownPreviewWebViewContent: some View {
         if canInstallMarkdownPreviewWebContent {
+#if os(macOS)
             MarkdownPreviewWebView(
                 html: markdownPreviewRenderedHTML.isEmpty
                     ? markdownPreviewLoadingHTML(preferDarkMode: markdownPreviewPreferDarkMode)
                     : markdownPreviewRenderedHTML,
                 baseURL: localPreviewBaseURL,
-                // Keep the preview document inert. The app-owned WebKit bridge still
-                // uses evaluateJavaScript for scroll synchronization, but page
-                // scripts supplied by document content are not enabled.
+                allowsContentJavaScript: false,
+                documentID: viewModel.selectedTab?.id,
+                synchronizedScrollFraction: markdownPreviewSynchronousScroll ? markdownPreviewEditorScrollFraction : nil,
+                zoom: CGFloat(markdownPreviewZoomClamped),
+                onZoomChange: { setMarkdownPreviewZoom(Double($0)) }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityLabel("Markdown Preview Content")
+#else
+            MarkdownPreviewWebView(
+                html: markdownPreviewRenderedHTML.isEmpty
+                    ? markdownPreviewLoadingHTML(preferDarkMode: markdownPreviewPreferDarkMode)
+                    : markdownPreviewRenderedHTML,
+                baseURL: localPreviewBaseURL,
                 allowsContentJavaScript: false,
                 documentID: viewModel.selectedTab?.id,
                 synchronizedScrollFraction: markdownPreviewSynchronousScroll ? markdownPreviewEditorScrollFraction : nil
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityLabel("Markdown Preview Content")
+#endif
         } else {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

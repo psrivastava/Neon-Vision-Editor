@@ -88,32 +88,41 @@ extension ContentView {
 
     @ViewBuilder
     var startupOverlay: some View {
-        // ScrollView keeps the welcome stack inside the editor pane. Without
-        // it the content exceeds available height and bleeds over the title
-        // row and the status bar. `.clipped()` on the outer frame also
-        // defends against hosting-view overflow.
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 20) {
-                if shouldShowSafeModeStartupCard {
-                    safeModeStartupCard
-                }
-                if shouldShowWelcomeCard {
-                    welcomeCard
-                }
-                if shouldShowStartupRecentFilesCard {
-                    if !sharedImportItems.isEmpty {
-                        startupSharedImportsCard
+        // The overlay NSHostingView is sized to the ContentContainer's full
+        // bounds, but a plain SwiftUI ScrollView inside that host sometimes
+        // treats the top as part of a safe area and draws the first child
+        // ABOVE its viewport — the welcome card's icon then gets clipped by
+        // the content container top. GeometryReader forces an explicit frame
+        // the ScrollView must respect, and the inner `frame(minHeight:,
+        // alignment: .top)` guarantees the stack is top-anchored whether the
+        // content fits or needs to scroll.
+        GeometryReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 20) {
+                    if shouldShowSafeModeStartupCard {
+                        safeModeStartupCard
                     }
-                    if !startupRecentFiles.isEmpty {
-                        startupRecentFilesCard
+                    if shouldShowWelcomeCard {
+                        welcomeCard
+                    }
+                    if shouldShowStartupRecentFilesCard {
+                        if !sharedImportItems.isEmpty {
+                            startupSharedImportsCard
+                        }
+                        if !startupRecentFiles.isEmpty {
+                            startupRecentFilesCard
+                        }
                     }
                 }
+                .padding(.horizontal, 24)
+                .padding(.top, 32)
+                .padding(.bottom, 40)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: proxy.size.height, alignment: .top)
             }
-            .frame(maxWidth: .infinity)
-            .padding(24)
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipped()
     }
 
     /// App identity + four quick actions, matching the NotepadMac layout.
