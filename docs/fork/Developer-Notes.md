@@ -7,6 +7,27 @@ person (or the next rebase) doesn't rediscover them the hard way._
 Branch: `rebuild/upstream-v2.1`. Deploy target: `/Applications/nve.app` (via
 `scripts/fork/build-and-deploy.sh`). The fork is only ever tested from `/Applications/nve.app`.
 
+## Keeping this file current
+
+Every merge, shell/chrome change, and non-obvious fix lands a line here — the file is the fork's
+only running institutional memory. To make it hard to forget:
+
+```sh
+scripts/fork/install-hooks.sh            # one-time, per clone
+```
+
+Installs `.git/hooks/pre-commit`, which chains to Amazon's git-defender hook and then prints a
+reminder when a commit is a merge or touches a fork shell/rendering file without also staging
+this document. It warns — it never blocks. Bypass with `NVE_SKIP_NOTES_CHECK=1 git commit ...`.
+
+What to capture:
+
+- **Merges from upstream** → append under "Upstream merges" with the merge base, the tag span,
+  every conflict and its resolution, and the headline upstream features that landed.
+- **New lessons** → append under the numbered "Hard-won learnings" list (don't renumber in place —
+  only add).
+- **New shipped behaviour** → append a row to the "Fork enhancements" table.
+
 ## Enhancements delivered
 
 | Feature | What it does | Where |

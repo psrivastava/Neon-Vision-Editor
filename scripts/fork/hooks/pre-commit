@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Fork pre-commit hook.
+#
+# 1. Chains to the globally-configured hook (git-defender) if one exists, so
+#    this hook doesn't shadow Amazon's defender install.
+# 2. Warns (never blocks) when:
+#      - this is a merge commit and docs/fork/Developer-Notes.md is not in
+#        the staged diff
+#      - staged files touch the fork shell/rendering surfaces and
+#        docs/fork/Developer-Notes.md is not in the staged diff
+#
+# Install:
+#   scripts/fork/install-hooks.sh
+#
+# Bypass the warning: NVE_SKIP_NOTES_CHECK=1 git commit ...
+
+set -eu
+
+# --- 1. Delegate to the global hook (git-defender) when configured ---
+GLOBAL_HOOKS="$(git config --get core.hooksPath || true)"
+if [ -n "${GLOBAL_HOOKS}" ] && [ -x "${GLOBAL_HOOKS}/pre-commit" ]; then
+    "${GLOBAL_HOOKS}/pre-commit" "$@"
+fi
+
+# --- 2. Developer-Notes reminder ---
+if [ "${NVE_SKIP_NOTES_CHECK:-0}" = "1" ]; then
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+NOTES="docs/fork/Developer-Notes.md"
+STAGED="$(git diff --cached --name-only)"
+
+notes_staged() {
+    printf '%s\n' "${STAGED}" | grep -qxF "${NOTES}"
+}
+
+warn() {
+    printf '\n\033[33m⚠  Developer-Notes.md reminder\033[0m — %s\n' "$1" >&2
+    printf '   File: %s\n' "${REPO_ROOT}/${NOTES}" >&2
+    printf '   Bypass once: NVE_SKIP_NOTES_CHECK=1 git commit ...\n\n' >&2
+}
+
+# Merge commits: always noteworthy.
+if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ] && ! notes_staged; then
+    warn "This is a MERGE commit. Capture the merge (source, conflict resolutions, notable features landing) in Developer-Notes.md under 'Upstream merges'."
+fi
+
+# Fork shell / rendering / toolbar surfaces — if these change without a note,
+# the fork's lesson log goes stale.
+SHELL_PATTERNS='
+Project/Sources/Neon Vision Editor/UI/ContentView.swift
+Project/Sources/Neon Vision Editor/UI/ContentView+StartupOverlay.swift
+Project/Sources/Neon Vision Editor/UI/ContentView+TabChromeStatus.swift
+Project/Sources/Neon Vision Editor/UI/ContentView+Toolbar.swift
+Project/Sources/Neon Vision Editor/UI/ContentView+ProjectSidebar.swift
+Project/Sources/Neon Vision Editor/UI/ContentView+MarkdownPreviewUI.swift
+Project/Sources/Neon Vision Editor/UI/MarkdownPreviewWebView.swift
+Project/Sources/Neon Vision Editor/UI/MacDocumentContentController.swift
+Project/Sources/Neon Vision Editor/UI/MacDocumentToolbar.swift
+Project/Sources/Neon Vision Editor/UI/VirtualEditorView+macOS.swift
+Project/Sources/Neon Vision Editor/UI/SidebarViews.swift
+Project/Sources/Neon Vision Editor/App/MacDocumentWindowTabs.swift
+Project/Sources/Neon Vision Editor/Fork/SurfaceStyle.swift
+'
+
+hit=0
+while IFS= read -r pattern; do
+    [ -z "${pattern}" ] && continue
+    if printf '%s\n' "${STAGED}" | grep -qxF "${pattern}"; then
+        hit=1
+        break
+    fi
+done <<EOF
+${SHELL_PATTERNS}
+EOF
+
+if [ "${hit}" = "1" ] && ! notes_staged; then
+    warn "Fork shell/rendering files are changing. If this is a new lesson, pattern, or shipped behavior, add a line to Developer-Notes.md so the next merge inherits it."
+fi
+
+exit 0
