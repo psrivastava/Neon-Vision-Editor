@@ -9,16 +9,8 @@ Branch: `rebuild/upstream-v2.1`. Deploy target: `/Applications/nve.app` (via
 
 ## Keeping this file current
 
-Every merge, shell/chrome change, and non-obvious fix lands a line here — the file is the fork's
-only running institutional memory. To make it hard to forget:
-
-```sh
-scripts/fork/install-hooks.sh            # one-time, per clone
-```
-
-Installs `.git/hooks/pre-commit`, which chains to Amazon's git-defender hook and then prints a
-reminder when a commit is a merge or touches a fork shell/rendering file without also staging
-this document. It warns — it never blocks. Bypass with `NVE_SKIP_NOTES_CHECK=1 git commit ...`.
+This file is the fork's only running institutional memory. Every manual merge, every shell/chrome
+change, and every non-obvious fix lands a line here — that's a rule, not a hook.
 
 What to capture:
 
