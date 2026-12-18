@@ -18,30 +18,13 @@ extension ContentView {
     }
 
     private var delimitedModeControl: some View {
-        Group {
-#if canImport(UIKit)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    delimitedModePicker
-                    structuredDelimitedStatus
-                    Spacer(minLength: 0)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    delimitedModePicker
-                        .frame(maxWidth: .infinity)
-                    structuredDelimitedStatus
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-#else
-            HStack(spacing: 10) {
-                delimitedModePicker
-                structuredDelimitedStatus
-                Spacer(minLength: 0)
-            }
-#endif
+        // FORK: Filter + sort moved into the WKWebView table itself (same JS
+        // enhancer the Markdown preview uses). The mode bar only shows the
+        // Table / Text picker and parser status.
+        HStack(spacing: 10) {
+            delimitedModePicker
+            structuredDelimitedStatus
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
@@ -113,6 +96,98 @@ extension ContentView {
             structuredHeaderBackgroundShape
                 .fill(delimitedHeaderBackgroundColor)
         }
+    }
+
+    // FORK: CSV/TSV table sort + filter. Filter + sort state lives on
+    // ContentView; this computed property applies them to the current
+    // snapshot. Editing is disabled whenever either is active because
+    // the displayed row index no longer maps 1:1 to snapshot.rows.
+    var displayedDelimitedRows: [[String]] {
+        guard let snapshot = delimitedTableSnapshot else { return [] }
+        var rows = snapshot.rows
+        let query = delimitedFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if forkDelimitedTableToolsEnabled && !query.isEmpty {
+            rows = rows.filter { row in
+                row.contains { $0.lowercased().contains(query) }
+            }
+        }
+        if forkDelimitedTableToolsEnabled, let col = delimitedSortColumn {
+            let cellText: ([String]) -> String = { row in
+                col < row.count ? row[col] : ""
+            }
+            let numeric = rows.allSatisfy { row in
+                let s = cellText(row).trimmingCharacters(in: .whitespacesAndNewlines)
+                return s.isEmpty || Double(s) != nil
+            }
+            rows.sort { a, b in
+                let sa = cellText(a).trimmingCharacters(in: .whitespacesAndNewlines)
+                let sb = cellText(b).trimmingCharacters(in: .whitespacesAndNewlines)
+                let cmp: Bool
+                if numeric {
+                    cmp = (Double(sa) ?? 0) < (Double(sb) ?? 0)
+                } else {
+                    cmp = sa.localizedStandardCompare(sb) == .orderedAscending
+                }
+                return delimitedSortAscending ? cmp : !cmp
+            }
+        }
+        return rows
+    }
+
+    var isDelimitedTableToolsActive: Bool {
+        guard forkDelimitedTableToolsEnabled else { return false }
+        let hasFilter = !delimitedFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasFilter || delimitedSortColumn != nil
+    }
+
+    @ViewBuilder
+    private var delimitedTableToolsFilterField: some View {
+        if forkDelimitedTableToolsEnabled && shouldShowDelimitedTable {
+            TextField("Filter rows…", text: $delimitedFilterQuery)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 220)
+                .accessibilityLabel("Filter CSV or TSV rows")
+        }
+    }
+
+    @ViewBuilder
+    private var delimitedTableToolsToggleButton: some View {
+        if shouldShowDelimitedTable {
+            Menu {
+                Toggle("Sort & Filter", isOn: $forkDelimitedTableToolsEnabled)
+                if delimitedSortColumn != nil || !delimitedFilterQuery.isEmpty {
+                    Divider()
+                    Button("Clear Sort & Filter") {
+                        delimitedSortColumn = nil
+                        delimitedFilterQuery = ""
+                    }
+                }
+            } label: {
+                Image(systemName: isDelimitedTableToolsActive
+                      ? "line.3.horizontal.decrease.circle.fill"
+                      : "line.3.horizontal.decrease.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .frame(width: 28)
+            .help("Table Sort & Filter")
+            .accessibilityLabel("Table sort and filter options")
+        }
+    }
+
+    func delimitedHeaderSortTapped(columnIndex: Int) {
+        guard forkDelimitedTableToolsEnabled else { return }
+        if delimitedSortColumn == columnIndex {
+            delimitedSortAscending.toggle()
+        } else {
+            delimitedSortColumn = columnIndex
+            delimitedSortAscending = true
+        }
+    }
+
+    func delimitedHeaderSortIndicator(columnIndex: Int) -> String? {
+        guard forkDelimitedTableToolsEnabled,
+              delimitedSortColumn == columnIndex else { return nil }
+        return delimitedSortAscending ? "▲" : "▼"
     }
 
     private var delimitedModePicker: some View {
@@ -259,21 +334,18 @@ extension ContentView {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let snapshot = delimitedTableSnapshot {
-                let isEditable = !snapshot.truncated && viewModel.selectedTab?.isReadOnlyPreview != true
-                ScrollView([.horizontal, .vertical]) {
-                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                        Section {
-                            ForEach(Array(snapshot.rows.enumerated()), id: \.offset) { index, row in
-                                delimitedRowView(cells: row, isHeader: false, rowIndex: index, isEditable: isEditable)
-                            }
-                        } header: {
-                            delimitedRowView(cells: snapshot.header, isHeader: true, rowIndex: nil, isEditable: isEditable)
-                                .zIndex(1)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                }
+                // FORK: Render as an HTML table in WKWebView with the same
+                // sort/filter enhancer used by the Markdown preview. Native
+                // text selection, consistent visuals, no custom grid chrome.
+                DelimitedTableWebView(
+                    header: snapshot.header,
+                    rows: snapshot.rows,
+                    preferDarkMode: colorScheme == .dark,
+                    truncatedNote: snapshot.truncated
+                        ? "Showing \(snapshot.displayedRows) of \(snapshot.totalRows) rows."
+                        : nil,
+                    documentID: viewModel.selectedTab?.id
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 Text(delimitedTableStatus.isEmpty ? "No rows found." : delimitedTableStatus)
@@ -646,15 +718,38 @@ extension ContentView {
                     }
                 )
             } else {
-                Text(cell)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 4) {
+                    // FORK: Body cells get drag-to-select; without this, drags fall through
+                    // to the fullSizeContentView window and move the window. Headers skip
+                    // selection so single-click sort works cleanly.
+                    if isHeader {
+                        Text(cell)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(cell)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .textSelection(.enabled)
+                    }
+                    if isHeader, let arrow = delimitedHeaderSortIndicator(columnIndex: columnIndex) {
+                        Text(arrow)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
                     .contentShape(Rectangle())
                     .focusable(isEditable)
                     .onTapGesture(count: 2) {
                         guard isEditable else { return }
                         activeDelimitedCell = position
                     }
+                    // FORK: Single-click sort only on headers; attaching this on body cells
+                    // would swallow the mouseDown before textSelection can start a drag.
+                    .modifier(DelimitedHeaderTapModifier(isHeader: isHeader) {
+                        delimitedHeaderSortTapped(columnIndex: columnIndex)
+                    })
                     .onKeyPress(.return) {
                         guard isEditable else { return .ignored }
                         activeDelimitedCell = position
@@ -1149,6 +1244,22 @@ extension ContentView {
         return result
     }
 
+}
+
+// FORK: Only headers get the sort tap. Body cells must NOT attach any single-tap
+// gesture — it would intercept mouseDown before .textSelection can start a drag,
+// which is why the whole window moved instead of selecting cell text.
+private struct DelimitedHeaderTapModifier: ViewModifier {
+    let isHeader: Bool
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if isHeader {
+            content.onTapGesture(count: 1, perform: action)
+        } else {
+            content
+        }
+    }
 }
 
 private struct DelimitedTableCellEditor: View {

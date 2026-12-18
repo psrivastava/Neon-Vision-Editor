@@ -437,7 +437,8 @@ extension ContentView {
             markdownPreviewBackgroundStyle.rawValue,
             markdownPreviewDialect.rawValue,
             String(enableTranslucentWindow),
-            String(Int(markdownPreviewRuntimeFontSize.rounded()))
+            String(Int(markdownPreviewRuntimeFontSize.rounded())),
+            "tt:\(forkMarkdownPreviewTableToolsEnabled ? 1 : 0)"
         ].joined(separator: "|")
     }
 
@@ -603,16 +604,128 @@ extension ContentView {
         \(MarkdownMathRenderer.stylesheet(for: bodyHTML))
         </style>
         </head>
-        <body class="\(template)">
+        <body class="\(template)" data-nve-table-tools="\(forkMarkdownPreviewTableToolsEnabled ? "1" : "0")">
         <main class="content">
         <!-- nve-preview-content-start -->
         \(bodyHTML)
         <!-- nve-preview-content-end -->
         </main>
         \(Self.markdownPreviewCodeBlockScript())
+        \(Self.markdownPreviewTableScript())
         </body>
         </html>
         """
+    }
+
+    /// FORK: Styles for the WKUserScript-injected table sort/filter widgets.
+    /// The JS enhancer lives in MarkdownPreviewWebView.swift (installed as a
+    /// WKUserScript) because the preview has `allowsContentJavaScript: false`,
+    /// so inline `<script>` tags in markdownPreviewHTML would never execute.
+    nonisolated static func markdownPreviewTableScript() -> String {
+        #"""
+        <style>
+        .nve-table-wrap { margin: 1em 0; }
+        .nve-table-filter {
+          display: block; width: 100%; max-width: 320px;
+          margin: 0 0 6px 0; padding: 4px 8px;
+          font: inherit; font-size: 0.9em;
+          border: 1px solid var(--nve-border, rgba(127,127,127,0.35));
+          border-radius: 6px;
+          background: var(--nve-input-bg, transparent);
+          color: inherit;
+          box-sizing: border-box;
+        }
+        .nve-table-filter:focus { outline: none; border-color: #4a9eff; }
+        .nve-sort-arrow { opacity: 0.45; font-size: 0.85em; margin-left: 4px; }
+        main.content th[data-nve-sort-dir="asc"] .nve-sort-arrow,
+        main.content th[data-nve-sort-dir="desc"] .nve-sort-arrow { opacity: 1; }
+        main.content th { user-select: none; }
+        </style>
+        """#
+    }
+
+    /// FORK: JS source for the table sort/filter enhancer, installed as a
+    /// WKUserScript at documentEnd by `installMarkdownPreviewTableToolsBridge`.
+    /// Kept here so the markup, styles and script live side by side.
+    nonisolated static func markdownPreviewTableToolsScriptSource() -> String {
+        #"""
+        (() => {
+          const enhance = () => {
+            if (document.body && document.body.dataset.nveTableTools === '0') return;
+            document.querySelectorAll('main.content table').forEach(table => {
+              if (table.dataset.nveEnhanced === '1') return;
+              let thead = table.tHead;
+              let tbody = table.tBodies[0];
+              if (!thead && tbody && tbody.rows.length >= 2) {
+                const firstRow = tbody.rows[0];
+                thead = document.createElement('thead');
+                thead.appendChild(firstRow);
+                table.insertBefore(thead, tbody);
+              }
+              if (!thead || !thead.rows.length || !tbody || tbody.rows.length < 1) return;
+              table.dataset.nveEnhanced = '1';
+              const wrap = document.createElement('div');
+              wrap.className = 'nve-table-wrap';
+              const filter = document.createElement('input');
+              filter.type = 'search';
+              filter.placeholder = 'Filter rows…';
+              filter.className = 'nve-table-filter';
+              filter.addEventListener('input', () => {
+                const q = filter.value.toLowerCase();
+                Array.from(tbody.rows).forEach(row => {
+                  const show = !q || Array.from(row.cells).some(c => c.textContent.toLowerCase().includes(q));
+                  row.style.display = show ? '' : 'none';
+                });
+              });
+              table.parentNode.insertBefore(wrap, table);
+              wrap.appendChild(filter);
+              wrap.appendChild(table);
+              const headers = thead.rows[0].cells;
+              Array.from(headers).forEach((th, colIdx) => {
+                th.style.cursor = 'pointer';
+                th.dataset.nveSortDir = '';
+                const arrow = document.createElement('span');
+                arrow.className = 'nve-sort-arrow';
+                arrow.textContent = '↕';
+                th.appendChild(arrow);
+                th.addEventListener('click', () => {
+                  const dir = th.dataset.nveSortDir === 'asc' ? 'desc' : 'asc';
+                  Array.from(headers).forEach(h => {
+                    h.dataset.nveSortDir = '';
+                    const a = h.querySelector('.nve-sort-arrow');
+                    if (a) a.textContent = '↕';
+                  });
+                  th.dataset.nveSortDir = dir;
+                  arrow.textContent = dir === 'asc' ? '▲' : '▼';
+                  const rows = Array.from(tbody.rows);
+                  const numeric = rows.every(r => {
+                    const t = (r.cells[colIdx] ? r.cells[colIdx].textContent : '').trim();
+                    return t === '' || !isNaN(parseFloat(t));
+                  });
+                  rows.sort((a, b) => {
+                    const ta = (a.cells[colIdx] ? a.cells[colIdx].textContent : '').trim();
+                    const tb = (b.cells[colIdx] ? b.cells[colIdx].textContent : '').trim();
+                    let cmp;
+                    if (numeric) {
+                      cmp = (parseFloat(ta) || 0) - (parseFloat(tb) || 0);
+                    } else {
+                      cmp = ta.localeCompare(tb, undefined, {numeric: true, sensitivity: 'base'});
+                    }
+                    return dir === 'asc' ? cmp : -cmp;
+                  });
+                  rows.forEach(r => tbody.appendChild(r));
+                });
+              });
+            });
+          };
+          window.__nveEnhanceTables = enhance;
+          try { enhance(); } catch (_) {}
+          try {
+            const mo = new MutationObserver(() => { try { enhance(); } catch (_) {} });
+            mo.observe(document.body || document.documentElement, { childList: true, subtree: true });
+          } catch (_) {}
+        })();
+        """#
     }
 
     nonisolated static func markdownPreviewCodeBlockScript() -> String {
