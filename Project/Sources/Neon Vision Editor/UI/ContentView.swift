@@ -972,6 +972,10 @@ struct ContentView: View {
     /// time to [markdownPreviewZoomMin, markdownPreviewZoomMax]. Driven by
     /// toolbar buttons, Cmd+scroll, and trackpad pinch.
     @AppStorage("ForkMarkdownPreviewZoom") var markdownPreviewZoom: Double = 1.0
+    /// FORK: Toggle rainbow sort + filter widgets on rendered Markdown tables.
+    /// Flows into the body's `data-nve-table-tools` attribute; the injected
+    /// enhance script is a no-op when `"0"`.
+    @AppStorage("ForkMarkdownPreviewTableTools") var forkMarkdownPreviewTableToolsEnabled: Bool = true
     var markdownPreviewZoomMin: Double { 0.5 }
     var markdownPreviewZoomMax: Double { 3.0 }
     var markdownPreviewZoomClamped: Double {
@@ -1333,6 +1337,13 @@ struct ContentView: View {
     @State var isBuildingDelimitedTable: Bool = false
     @State var delimitedTableStatus: String = ""
     @State var delimitedParseTask: Task<Void, Never>? = nil
+    // FORK: Table tools (sort + filter) for CSV/TSV table mode. State is
+    // session-ephemeral so switching files resets it; the on/off toggle is
+    // persisted so the user's preference sticks.
+    @AppStorage("ForkDelimitedTableToolsEnabled") var forkDelimitedTableToolsEnabled: Bool = true
+    @State var delimitedFilterQuery: String = ""
+    @State var delimitedSortColumn: Int? = nil
+    @State var delimitedSortAscending: Bool = true
     @State var plistViewMode: PlistViewMode = .structure
     @State var plistStructureNodes: [PlistStructureNode] = []
     @State var plistStructureStatus: String = ""

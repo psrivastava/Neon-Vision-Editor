@@ -4221,6 +4221,12 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
         let htmlViewport = isHTMLLikeSyntaxLanguage(syntaxLanguage) ? viewport : nil
         let literalScanner = SyntaxLiteralScanner.forLanguage(syntaxLanguage)
         let literalViewport = literalScanner == nil ? nil : viewport
+        // FORK-SEAM(csv-rainbow): sniff the delimiter once from the whole text so
+        // every viewport line colors columns consistently, even blank or
+        // comma-less lines. Only used when the language is csv/tsv.
+        let csvRainbowDelimiter: unichar = syntaxLanguage == "csv"
+            ? ForkCSVRainbow.detectDelimiter(in: htmlText as NSString)
+            : 0
         syntaxHighlightSignposter.emitEvent("queued_macos")
         syntaxHighlightTask = Task { [weak self] in
             let initialHTMLState: HTMLSyntaxState?
@@ -4334,8 +4340,20 @@ final class VirtualEditorCanvas: NSView, NSTextInputClient {
                     ) {
                         lineSpans = ranges.map { VirtualEditorSyntaxSpan(range: $0.0, color: $0.1) }
                     }
+                    // FORK-SEAM(csv-rainbow): paint each field with a hue
+                    // chosen by its column index so rows read as vertical
+                    // color stripes. Regex can't do index-based coloring, so
+                    // this branch replaces the CSV regex fallback below.
+                    if syntaxLanguage == "csv" {
+                        let csvRanges = ForkCSVRainbow.colorRanges(line: source, delimiter: csvRainbowDelimiter)
+                        lineSpans = csvRanges.compactMap { (fieldRange, color) in
+                            let clipped = NSIntersectionRange(fieldRange, range)
+                            guard clipped.length > 0 else { return nil }
+                            return VirtualEditorSyntaxSpan(range: clipped, color: color)
+                        }
+                    }
                     var fallbackSpans: [(priority: Int, span: VirtualEditorSyntaxSpan)] = []
-                    for (pattern, color) in patterns where syntaxLanguage != "json" {
+                    for (pattern, color) in patterns where syntaxLanguage != "json" && syntaxLanguage != "csv" {
                         guard !Task.isCancelled else { return result }
                         guard let regex = cachedSyntaxRegex(pattern: pattern, options: [.anchorsMatchLines]) else { continue }
                         let matches = regex.matches(in: line.text, range: range).map {

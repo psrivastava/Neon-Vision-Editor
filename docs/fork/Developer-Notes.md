@@ -36,6 +36,7 @@ What to capture:
 | **In-app document tab pills** | Native window-tabbing disabled via `MacDocumentTabPolicy.forkInAppTabsEnabled`; file-opens stay in the current window as pills. Hover shows the `~`-abbreviated path; right-click gives Close Tab / Close Other / Close to the Right / Copy File Name / Copy File Path / Reveal in Finder. Two-tone treatment: current tab filled, previously-selected tab muted accent. | `UI/ContentView+TabChromeStatus.swift` (`forkMacTabStrip`, `forkMacTabPill`, `forkMacTabContextMenu`), `App/MacDocumentWindowTabs.swift` (`preferredTabbingMode`, destination nulled when in-app tabs on), `UI/ContentView.swift` (`previousSelectedTabID`) |
 | **Right sidebar — Git + Terminal tabs, sync-to-current-file** | Added a `Git` tab (unconditional; renders `gitFileStatusMap` as A/M/D/R rows, click opens file). Terminal tab is already present under `#if os(macOS) && !APP_STORE_BUILD`. Sync-to-current-file button (⇄, `arrow.left.arrow.right`) expands the tree to the selected tab's file. Tab pills have the same two-tone treatment as document pills. | `UI/SidebarViews.swift` (`ProjectSidebarTab.git`, `gitContent`, `gitChangeRow`, `tabButton` previous-tint, sync button in `filesContent`) |
 | **Native-drag resize handles** | Resize divider's hover area used to be a transparent SwiftUI view, which lost the mouse to AppKit neighbours (editor) and let `isMovableByWindowBackground` turn the gesture into a window move. Added an `onNativeDrag` path on `MacSidebarResizeDivider` — the AppKit tracking view handles mouseDown/Dragged/Up in window coordinates, overrides `mouseDownCanMoveWindow = false`, and biases its hit area away from the editor. | `UI/ContentView+ProjectSidebar.swift` (`MacSidebarResizeDivider.onNativeDrag`, `MacSidebarResizeCursorTrackingView.TrackingView`) |
+| **Rainbow CSV/TSV coloring** | In text/source view for CSV and TSV files, each column index gets its own hue from a 10-slot palette (wrapped). Delimiter is sniffed once from the first non-empty line (`,` vs `\t`); fields honor RFC-4180 double-quoted fields with `""` escapes. The delimiter character itself keeps the base text color so rows read as vertical color stripes. Table view is unchanged. | `Fork/CSVRainbowHighlighter.swift`, seam in `UI/VirtualEditorView+macOS.swift` `scheduleSyntaxHighlighting()` |
 | **Deploy guard: don't swap bundle under a running instance** | `scripts/fork/build-and-deploy.sh` now asks `/Applications/nve.app` to quit via `osascript "quit app"` before the clean-copy step (unix inodes stay mapped under a running process — rm+cp "works" on disk but the live process keeps running the old binary from memory). Waits up to 15 s; aborts if the app is still up (e.g. an unsaved-changes prompt). | `scripts/fork/build-and-deploy.sh` |
 
 ## Learnings & gotchas (the expensive ones)
@@ -122,6 +123,19 @@ What to capture:
     `scrollWheel` (Cm d-modifier → delta) and `magnify` (multiplicative) — both route through a
     single `onZoomChange(CGFloat)` callback so the toolbar, pinch and Cmd+scroll drive the same
     state. See `MarkdownPreviewWebView.swift`.
+
+14. **Column-index coloring needs its own per-line branch, parallel to JSON.**
+    The regex patterns in `getSyntaxPatterns` can only color a span by what it
+    *is* (quoted string, number, separator), not by *which column* it occupies,
+    so CSV rainbow can't live there. The fix mirrors the fork's tree-sitter
+    seam: sniff the delimiter once from `htmlText` before the detached task,
+    then inside the per-line loop in `scheduleSyntaxHighlighting()` paint field
+    ranges with `palette[column % palette.count]` and skip the regex fallback
+    for `syntaxLanguage == "csv"`. Delimiter detection runs on the first
+    non-empty line (`,` vs `\t` wins), so TSV and CSV share the same code
+    path. **Lesson: when a highlighting need is positional, not categorical,
+    add a dedicated seam next to the JSON/HTML paths instead of trying to
+    wedge it into the regex patterns.**
 
 ## Upstream merges
 

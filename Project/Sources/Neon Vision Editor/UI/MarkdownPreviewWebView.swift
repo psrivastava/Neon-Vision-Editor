@@ -440,6 +440,9 @@ private func makeConfiguredWebView(
     if let scrollMessageHandler {
         installMarkdownPreviewCodeCopyBridge(in: configuration.userContentController, handler: scrollMessageHandler)
     }
+    // FORK: table sort + filter widgets on Markdown preview. The preview
+    // disables content JS, so this must be a WKUserScript (privileged).
+    installMarkdownPreviewTableToolsBridge(in: configuration.userContentController)
 #if os(macOS)
     configuration.userContentController.addUserScript(makeMacPreviewOverlayScrollerUserScript())
 #endif
@@ -529,6 +532,21 @@ func installMarkdownPreviewCodeCopyBridge(in controller: WKUserContentController
     controller.addUserScript(
         WKUserScript(
             source: makeMarkdownPreviewCodeCopyScriptSource(),
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true,
+            in: .defaultClient
+        )
+    )
+}
+
+/// FORK: Installs the table sort + filter enhancer. Runs in `.defaultClient`
+/// so it executes regardless of `allowsContentJavaScript` on the preview and
+/// stays isolated from untrusted page scripts.
+@MainActor
+func installMarkdownPreviewTableToolsBridge(in controller: WKUserContentController) {
+    controller.addUserScript(
+        WKUserScript(
+            source: ContentView.markdownPreviewTableToolsScriptSource(),
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true,
             in: .defaultClient

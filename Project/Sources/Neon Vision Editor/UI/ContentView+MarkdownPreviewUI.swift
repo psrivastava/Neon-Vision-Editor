@@ -172,6 +172,17 @@ extension ContentView {
                     Image(systemName: "checkmark")
                 }
             }
+            // FORK: Table sort + filter widgets. Re-render so the body's
+            // data-nve-table-tools attribute flips and the user script re-runs.
+            Button {
+                forkMarkdownPreviewTableToolsEnabled.toggle()
+                scheduleMarkdownPreviewRender(immediate: true)
+            } label: {
+                Label("Table Sort & Filter", systemImage: "line.3.horizontal.decrease.circle")
+                if forkMarkdownPreviewTableToolsEnabled {
+                    Image(systemName: "checkmark")
+                }
+            }
 #if os(macOS)
             Divider()
             markdownPreviewPaneExportMenu

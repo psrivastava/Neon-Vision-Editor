@@ -44,6 +44,7 @@ nonisolated enum MarkdownPreviewContentUpdate {
           });
           while (root.childNodes.length > nodes.length) root.lastChild.remove();
           if (typeof window.__nveEnhanceCodeBlocks === 'function') window.__nveEnhanceCodeBlocks();
+          if (typeof window.__nveEnhanceTables === 'function') window.__nveEnhanceTables();
           window.scrollTo(0, ratio * Math.max(0, document.documentElement.scrollHeight - window.innerHeight));
           return true;
         })();
